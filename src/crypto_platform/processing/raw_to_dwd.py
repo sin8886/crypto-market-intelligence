@@ -1,0 +1,124 @@
+"""Idempotent Polars batch normalization from immutable RAW to DWD."""
+
+from __future__ import annotations
+
+import gzip
+import hashlib
+import json
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import polars as pl
+
+from crypto_platform.schemas.market_data import DWD_SCHEMA_VERSION
+
+
+def _read_raw(path: Path) -> pl.DataFrame:
+    if path.suffix == ".gz":
+        with gzip.open(path, "rb") as source:
+            return pl.read_ndjson(source)
+    return pl.read_ndjson(path)
+
+
+def process_raw_file(source: str | Path, output_dir: str | Path) -> dict[str, Any]:
+    """Normalize one JSONL archive without modifying it; repeat runs overwrite outputs."""
+    source_path = Path(source)
+    target_dir = Path(output_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    source_hash = hashlib.sha256(source_path.read_bytes()).hexdigest()
+    frame = _read_raw(source_path)
+    rows = frame.to_dicts()
+
+    normalized: list[dict[str, Any]] = []
+    quarantined: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    duplicate_count = 0
+
+    for index, raw in enumerate(rows):
+        try:
+            event = json.loads(raw["raw_payload"])
+            event_type = event["e"]
+            symbol = str(event["s"]).upper()
+            received_at = datetime.fromisoformat(
+                raw["received_at"].replace("Z", "+00:00")
+            ).astimezone(UTC).isoformat()
+            if event_type == "trade":
+                key = (symbol, f"trade:{event['t']}")
+                dwd = {
+                    "schema_version": DWD_SCHEMA_VERSION,
+                    "symbol": symbol,
+                    "event_type": "trade",
+                    "trade_id": int(event["t"]),
+                    "price": str(event["p"]),
+                    "quantity": str(event["q"]),
+                    "trade_time_ms": int(event["T"]),
+                    "exchange_event_time_ms": int(event["E"]),
+                    "buyer_is_market_maker": bool(event["m"]),
+                    "received_at": received_at,
+                    "raw_payload": raw["raw_payload"],
+                }
+            elif event_type == "depthUpdate":
+                key = (
+                    symbol,
+                    f"depth:{event['U']}:{event['u']}:{raw['raw_payload']}",
+                )
+                dwd = {
+                    "schema_version": DWD_SCHEMA_VERSION,
+                    "symbol": symbol,
+                    "event_type": "depthUpdate",
+                    "first_update_id": int(event["U"]),
+                    "final_update_id": int(event["u"]),
+                    "exchange_event_time_ms": int(event["E"]),
+                    "received_at": received_at,
+                    "bids": json.dumps(event["b"], separators=(",", ":")),
+                    "asks": json.dumps(event["a"], separators=(",", ":")),
+                    "raw_payload": raw["raw_payload"],
+                }
+            else:
+                raise ValueError(f"unsupported event type: {event_type}")
+            dwd["is_duplicate"] = key in seen
+            if dwd["is_duplicate"]:
+                duplicate_count += 1
+            seen.add(key)
+            normalized.append(dwd)
+        except (KeyError, TypeError, ValueError, AttributeError) as error:
+            quarantined.append(
+                {
+                    "source_file": source_path.name,
+                    "source_row": index,
+                    "error": str(error),
+                    "raw_record": raw,
+                }
+            )
+
+    source_id = source_path.stem.removesuffix(".jsonl")
+    dwd_path = target_dir / f"{source_id}.dwd.parquet"
+    quarantine_path = target_dir / f"{source_id}.quarantine.jsonl"
+    report_path = target_dir / f"{source_id}.processing.json"
+
+    # Explicit column construction supports empty batches and stable schemas.
+    dwd_frame = pl.DataFrame(normalized, infer_schema_length=None) if normalized else pl.DataFrame()
+    temp_path = dwd_path.with_suffix(".parquet.tmp")
+    dwd_frame.write_parquet(temp_path)
+    temp_path.replace(dwd_path)
+    quarantine_text = "".join(
+        json.dumps(item, ensure_ascii=False, separators=(",", ":")) + "\n"
+        for item in quarantined
+    )
+    quarantine_path.write_text(quarantine_text, encoding="utf-8")
+    report = {
+        "source_file": source_path.name,
+        "source_sha256": source_hash,
+        "raw_rows": len(rows),
+        "normalized_rows": len(normalized),
+        "duplicate_rows_marked": duplicate_count,
+        "quarantined_rows": len(quarantined),
+        "dwd_file": dwd_path.name,
+        "quarantine_file": quarantine_path.name,
+        "schema_version": DWD_SCHEMA_VERSION,
+    }
+    report_path.write_text(
+        json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    return report
