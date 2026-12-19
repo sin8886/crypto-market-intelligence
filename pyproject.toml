@@ -14,6 +14,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=9.0",
+    "ruff>=0.14.0",
 ]
 
 [tool.setuptools.packages.find]

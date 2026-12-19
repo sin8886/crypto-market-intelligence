@@ -3,7 +3,10 @@ __pycache__/
 *.py[cod]
 *.pyo
 *.so
-
+# Python build artifacts
+*.egg-info/
+build/
+dist/
 # Virtual environments
 .venv/
 venv/

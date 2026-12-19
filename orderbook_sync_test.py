@@ -3,6 +3,7 @@ import json
 import time
 import urllib.request
 from decimal import Decimal
+
 import websockets
 
 SYMBOL = "BTCUSDT"

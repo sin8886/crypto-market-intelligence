@@ -5,7 +5,7 @@ import os
 import resource
 import time
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import websockets
@@ -27,12 +27,12 @@ URL = (
     "?streams=" + "/".join(STREAMS)
 )
 
-RUN_ID = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+RUN_ID = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
 OUT_DIR = Path("data/raw/validation") / f"run_{RUN_ID}"
 
 
 def utc_now():
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def process_memory():
@@ -87,7 +87,7 @@ async def main():
         while not stop.is_set():
             try:
                 raw = await asyncio.wait_for(ws.recv(), timeout=5)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 continue
 
             received_at = utc_now()
@@ -127,7 +127,7 @@ async def main():
                     item = await asyncio.wait_for(
                         queue.get(), timeout=1
                     )
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     continue
 
                 if item is None:
