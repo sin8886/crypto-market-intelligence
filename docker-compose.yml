@@ -1,4 +1,57 @@
 services:
+  flink-jobmanager:
+    image: flink:1.20.1-scala_2.12-java17
+    hostname: flink-jobmanager
+    command: jobmanager
+    ports:
+      - "8081:8081"
+    environment:
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: flink-jobmanager
+        state.checkpoints.dir: file:///opt/flink/checkpoints
+        execution.checkpointing.interval: 10000
+    volumes:
+      - flink-checkpoints:/opt/flink/checkpoints
+    mem_limit: 1g
+    cpus: 1.0
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8081/overview >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    restart: unless-stopped
+
+  flink-taskmanager:
+    image: flink:1.20.1-scala_2.12-java17
+    command: taskmanager
+    depends_on:
+      flink-jobmanager:
+        condition: service_healthy
+    environment:
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: flink-jobmanager
+        taskmanager.numberOfTaskSlots: 2
+        taskmanager.memory.process.size: 768m
+        state.checkpoints.dir: file:///opt/flink/checkpoints
+    volumes:
+      - flink-checkpoints:/opt/flink/checkpoints
+    mem_limit: 1g
+    cpus: 1.0
+    restart: unless-stopped
+
+  flink-example-submit:
+    image: flink:1.20.1-scala_2.12-java17
+    depends_on:
+      flink-jobmanager:
+        condition: service_healthy
+      flink-taskmanager:
+        condition: service_started
+    entrypoint: ["/bin/bash", "-ec"]
+    command:
+      - flink run -d -m flink-jobmanager:8081 /opt/flink/examples/streaming/WordCount.jar
+    restart: "no"
+
   kafka:
     image: apache/kafka:3.9.1
     hostname: kafka
@@ -50,3 +103,4 @@ services:
 
 volumes:
   kafka-data:
+  flink-checkpoints:
