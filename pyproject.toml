@@ -9,6 +9,7 @@ description = "Real-time cryptocurrency market data ingestion and microstructure
 requires-python = ">=3.12"
 dependencies = [
     "websockets>=17.0",
+    "pydantic>=2.0,<3.0",
 ]
 
 [project.optional-dependencies]
