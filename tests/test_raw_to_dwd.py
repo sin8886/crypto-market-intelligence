@@ -48,7 +48,10 @@ def test_processes_raw_idempotently_marks_duplicates_and_quarantines(tmp_path):
     assert [row["is_duplicate"] for row in rows] == [False, True]
     assert rows[0]["price"] == "1.2300"
     assert first["quarantined_rows"] == 1
+    assert first["row_count_reconciled"] is True
+    assert first["reason_code_counts"] == {"INVALID_RAW_JSON": 1}
     assert len(quarantine) == 1
+    assert (output / "raw.quality.csv").exists()
     assert second == first
     assert hashlib.sha256(source.read_bytes()).hexdigest() == original_hash
 

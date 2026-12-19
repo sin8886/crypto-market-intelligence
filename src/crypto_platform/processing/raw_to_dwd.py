@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import gzip
 import hashlib
 import json
@@ -19,6 +20,21 @@ def _read_raw(path: Path) -> pl.DataFrame:
         with gzip.open(path, "rb") as source:
             return pl.read_ndjson(source)
     return pl.read_ndjson(path)
+
+
+def _reason_code(error: Exception) -> str:
+    message = str(error).lower()
+    if "unsupported event type" in message:
+        return "UNSUPPORTED_EVENT_TYPE"
+    if "received_at" in message or "isoformat" in message:
+        return "INVALID_RECEIVED_AT"
+    if isinstance(error, KeyError):
+        return "MISSING_REQUIRED_FIELD"
+    if isinstance(error, json.JSONDecodeError):
+        return "INVALID_RAW_JSON"
+    if isinstance(error, (TypeError, ValueError)):
+        return "INVALID_EVENT_VALUE"
+    return "PROCESSING_ERROR"
 
 
 def process_raw_file(source: str | Path, output_dir: str | Path) -> dict[str, Any]:
@@ -87,6 +103,7 @@ def process_raw_file(source: str | Path, output_dir: str | Path) -> dict[str, An
                 {
                     "source_file": source_path.name,
                     "source_row": index,
+                    "reason_code": _reason_code(error),
                     "error": str(error),
                     "raw_record": raw,
                 }
@@ -96,6 +113,7 @@ def process_raw_file(source: str | Path, output_dir: str | Path) -> dict[str, An
     dwd_path = target_dir / f"{source_id}.dwd.parquet"
     quarantine_path = target_dir / f"{source_id}.quarantine.jsonl"
     report_path = target_dir / f"{source_id}.processing.json"
+    csv_report_path = target_dir / f"{source_id}.quality.csv"
 
     # Explicit column construction supports empty batches and stable schemas.
     dwd_frame = pl.DataFrame(normalized, infer_schema_length=None) if normalized else pl.DataFrame()
@@ -107,6 +125,17 @@ def process_raw_file(source: str | Path, output_dir: str | Path) -> dict[str, An
         for item in quarantined
     )
     quarantine_path.write_text(quarantine_text, encoding="utf-8")
+    event_counts: dict[str, int] = {}
+    duplicate_counts: dict[str, int] = {}
+    for row in normalized:
+        kind = row["event_type"]
+        event_counts[kind] = event_counts.get(kind, 0) + 1
+        if row["is_duplicate"]:
+            duplicate_counts[kind] = duplicate_counts.get(kind, 0) + 1
+    reason_counts: dict[str, int] = {}
+    for item in quarantined:
+        code = item["reason_code"]
+        reason_counts[code] = reason_counts.get(code, 0) + 1
     report = {
         "source_file": source_path.name,
         "source_sha256": source_hash,
@@ -114,6 +143,11 @@ def process_raw_file(source: str | Path, output_dir: str | Path) -> dict[str, An
         "normalized_rows": len(normalized),
         "duplicate_rows_marked": duplicate_count,
         "quarantined_rows": len(quarantined),
+        "row_count_reconciled": len(rows)
+        == len(normalized) + len(quarantined),
+        "event_counts": event_counts,
+        "duplicate_counts": duplicate_counts,
+        "reason_code_counts": reason_counts,
         "dwd_file": dwd_path.name,
         "quarantine_file": quarantine_path.name,
         "schema_version": DWD_SCHEMA_VERSION,
@@ -121,4 +155,16 @@ def process_raw_file(source: str | Path, output_dir: str | Path) -> dict[str, An
     report_path.write_text(
         json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
+    with csv_report_path.open("w", encoding="utf-8", newline="") as output:
+        writer = csv.writer(output)
+        writer.writerow(["metric", "event_type_or_reason", "count"])
+        writer.writerow(["raw_rows", "all", len(rows)])
+        writer.writerow(["normalized_rows", "all", len(normalized)])
+        writer.writerow(["quarantined_rows", "all", len(quarantined)])
+        for kind, count in sorted(event_counts.items()):
+            writer.writerow(["normalized_event_count", kind, count])
+        for kind, count in sorted(duplicate_counts.items()):
+            writer.writerow(["duplicate_count", kind, count])
+        for code, count in sorted(reason_counts.items()):
+            writer.writerow(["reason_code_count", code, count])
     return report
