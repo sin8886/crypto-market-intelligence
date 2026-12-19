@@ -1,8 +1,11 @@
 """Binance Spot Combined WebSocket client."""
 
+import asyncio
 import json
+import random
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 import websockets
@@ -10,6 +13,20 @@ from websockets.asyncio.client import ClientConnection
 
 BASE_URL = "wss://data-stream.binance.vision:443"
 SUPPORTED_SYMBOLS = {"BTCUSDT", "ETHUSDT"}
+ROTATE_AFTER_SECONDS = 23 * 60 * 60
+
+
+def classify_connection_error(error: BaseException) -> str:
+    """Return a stable category suitable for structured logs/metrics."""
+    if isinstance(error, websockets.ConnectionClosed):
+        return "connection_closed"
+    if isinstance(error, (TimeoutError, asyncio.TimeoutError)):
+        return "timeout"
+    if isinstance(error, OSError):
+        return "network_error"
+    if isinstance(error, ValueError):
+        return "invalid_message"
+    return "unexpected_error"
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,6 +50,9 @@ class BinanceWebSocketClient:
         ping_interval: float = 20.0,
         ping_timeout: float = 60.0,
         close_timeout: float = 10.0,
+        reconnect_min_delay: float = 1.0,
+        reconnect_max_delay: float = 60.0,
+        rotation_interval: float = ROTATE_AFTER_SECONDS,
     ) -> None:
         normalized_symbols = tuple(symbol.upper() for symbol in symbols)
 
@@ -53,7 +73,17 @@ class BinanceWebSocketClient:
         self._ping_interval = ping_interval
         self._ping_timeout = ping_timeout
         self._close_timeout = close_timeout
+        if reconnect_min_delay <= 0 or reconnect_max_delay < reconnect_min_delay:
+            raise ValueError("Reconnect delays must be positive and max >= min")
+        if rotation_interval <= 0:
+            raise ValueError("rotation_interval must be positive")
+        self._reconnect_min_delay = reconnect_min_delay
+        self._reconnect_max_delay = reconnect_max_delay
+        self._rotation_interval = rotation_interval
         self._connection: ClientConnection | None = None
+        self._connected_at: datetime | None = None
+        self._closed = False
+        self.last_error_category: str | None = None
 
     @property
     def streams(self) -> tuple[str, ...]:
@@ -87,6 +117,8 @@ class BinanceWebSocketClient:
             ping_timeout=self._ping_timeout,
             close_timeout=self._close_timeout,
         )
+        self._connected_at = datetime.now(UTC)
+        self._closed = False
 
     async def close(self) -> None:
         """Close the WebSocket connection gracefully."""
@@ -94,6 +126,8 @@ class BinanceWebSocketClient:
         if self._connection is not None:
             connection = self._connection
             self._connection = None
+            self._connected_at = None
+            self._closed = True
             await connection.close()
 
     async def __aenter__(self) -> "BinanceWebSocketClient":
@@ -123,6 +157,50 @@ class BinanceWebSocketClient:
                 yield await self.receive()
             except websockets.ConnectionClosed:
                 break
+
+    async def iter_forever(self) -> AsyncIterator[MarketStreamMessage]:
+        """Yield messages across disconnects, backing off and rotating connections.
+
+        Consumers that process depth updates should resynchronize their book
+        after this iterator reconnects, since messages may have been missed.
+        """
+        failures = 0
+        while not self._closed:
+            try:
+                if self._connection is None:
+                    await self.connect()
+                    failures = 0
+                age = (
+                    (datetime.now(UTC) - self._connected_at).total_seconds()
+                    if self._connected_at is not None
+                    else 0
+                )
+                until_rotation = max(0.001, self._rotation_interval - age)
+                try:
+                    message = await asyncio.wait_for(
+                        self.receive(), timeout=until_rotation
+                    )
+                    yield message
+                except TimeoutError:
+                    # Rotation deadline reached even if the stream was idle.
+                    await self.close()
+                    self._closed = False
+                    failures = 0
+            except asyncio.CancelledError:
+                await self.close()
+                raise
+            except Exception as error:
+                if self._closed:
+                    break
+                self.last_error_category = classify_connection_error(error)
+                await self.close()
+                self._closed = False
+                ceiling = min(
+                    self._reconnect_max_delay,
+                    self._reconnect_min_delay * (2 ** min(failures, 16)),
+                )
+                await asyncio.sleep(random.uniform(ceiling / 2, ceiling))
+                failures += 1
 
     @staticmethod
     def parse_message(raw_payload: str | bytes) -> MarketStreamMessage:
