@@ -293,6 +293,44 @@ def test_sequence_gap_invalidates_synchronizer_and_order_book():
     asyncio.run(
         _test_sequence_gap_invalidates_synchronizer_and_order_book()
     )
+
+
+async def _test_resynchronize_recovers_after_sequence_gap():
+    websocket = FakeWebSocketClient(
+        [
+            make_message("depthUpdate", make_depth(99, 101)),
+            make_message("depthUpdate", make_depth(103, 104)),
+        ]
+    )
+    book = OrderBook("BTCUSDT")
+    synchronizer = SnapshotSynchronizer(
+        "BTCUSDT", FakeRestClient(), websocket, book
+    )
+
+    try:
+        await synchronizer.synchronize()
+        with pytest.raises(RuntimeError, match="sequence gap"):
+            await synchronizer.process_next_update()
+        assert book.state.value == "invalid"
+
+        websocket.messages.put_nowait(
+            make_message(
+                "depthUpdate",
+                make_depth(99, 101, bids=[["60000.00", "4.0"]]),
+            )
+        )
+        await synchronizer.resynchronize()
+
+        assert book.state.value == "synchronized"
+        assert book.snapshot_update_id == 100
+        assert book.last_update_id == 101
+        assert book.bids[Decimal("60000.00")] == Decimal("4.0")
+    finally:
+        await synchronizer.close()
+
+
+def test_resynchronize_recovers_after_sequence_gap():
+    asyncio.run(_test_resynchronize_recovers_after_sequence_gap())
 async def _test_buffer_overflow_after_sync_invalidates_order_book():
     websocket = FakeWebSocketClient(
         [make_message("depthUpdate", make_depth(99, 101))]

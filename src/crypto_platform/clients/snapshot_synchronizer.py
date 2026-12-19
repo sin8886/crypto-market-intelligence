@@ -106,6 +106,21 @@ class SnapshotSynchronizer:
 
             raise
 
+    async def resynchronize(self, snapshot_limit: int = 100) -> OrderBook:
+        """Discard buffered state and rebuild from a fresh REST snapshot."""
+        if self._receiver_task is not None:
+            await self.close()
+        while not self._buffer.empty():
+            try:
+                self._buffer.get_nowait()
+                self._buffer.task_done()
+            except asyncio.QueueEmpty:
+                break
+        self._buffer_overflow = False
+        self._synchronized = False
+        self.order_book.invalidate()
+        return await self.synchronize(snapshot_limit=snapshot_limit)
+
     async def process_next_update(self) -> None:
         """Apply the next buffered depth event to the synchronized book."""
 
