@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from crypto_platform.orderbook.book import OrderBook
+from crypto_platform.orderbook.book import OrderBook, OrderBookState
 
 
 @pytest.fixture
@@ -56,6 +56,20 @@ def test_load_snapshot_initializes_order_book(snapshot):
     assert book.is_synchronized is True
     assert len(book.bids) == 2
     assert len(book.asks) == 2
+    assert book.state is OrderBookState.SYNCHRONIZED
+
+
+def test_order_book_state_transitions_empty_invalid_synchronized(snapshot):
+    book = OrderBook(symbol="BTCUSDT")
+    assert book.state is OrderBookState.EMPTY
+
+    book.invalidate()
+    assert book.state is OrderBookState.INVALID
+    with pytest.raises(RuntimeError, match="not synchronized"):
+        book.apply_update(make_event())
+
+    book.load_snapshot(snapshot)
+    assert book.state is OrderBookState.SYNCHRONIZED
 
 
 def test_snapshot_uses_decimal_precision(book):
@@ -145,6 +159,7 @@ def test_sequence_gap_invalidates_order_book(book):
         book.apply_update(event)
 
     assert book.is_synchronized is False
+    assert book.state is OrderBookState.INVALID
 
 
 def test_unsynchronized_book_rejects_updates():

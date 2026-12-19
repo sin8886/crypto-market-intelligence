@@ -3,7 +3,16 @@
 
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
+from enum import StrEnum
 from typing import Any
+
+
+class OrderBookState(StrEnum):
+    """Lifecycle states for the local order book."""
+
+    EMPTY = "empty"
+    SYNCHRONIZED = "synchronized"
+    INVALID = "invalid"
 
 
 @dataclass(slots=True)
@@ -14,7 +23,16 @@ class OrderBook:
     bids: dict[Decimal, Decimal] = field(default_factory=dict)
     asks: dict[Decimal, Decimal] = field(default_factory=dict)
     last_update_id: int | None = None
-    is_synchronized: bool = False
+    state: OrderBookState = OrderBookState.EMPTY
+
+    @property
+    def is_synchronized(self) -> bool:
+        """Compatibility property exposing whether the book can accept updates."""
+        return self.state is OrderBookState.SYNCHRONIZED
+
+    def invalidate(self) -> None:
+        """Mark the local state unusable until a fresh snapshot is loaded."""
+        self.state = OrderBookState.INVALID
 
     def load_snapshot(self, snapshot: Any) -> None:
         """Initialize the order book from a REST depth snapshot."""
@@ -31,7 +49,7 @@ class OrderBook:
         self.bids = bids
         self.asks = asks
         self.last_update_id = snapshot.last_update_id
-        self.is_synchronized = True
+        self.state = OrderBookState.SYNCHRONIZED
 
     def apply_update(self, event: dict[str, Any]) -> None:
         """Validate and atomically apply one Binance depth update."""
@@ -59,7 +77,7 @@ class OrderBook:
             return
 
         if first_update_id > self.last_update_id + 1:
-            self.is_synchronized = False
+            self.invalidate()
             raise RuntimeError("Depth update sequence gap detected")
 
         # Validate both sides before modifying either side.
