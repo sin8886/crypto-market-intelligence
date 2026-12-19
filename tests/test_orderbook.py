@@ -95,6 +95,42 @@ def test_best_bid_and_ask(book):
     )
 
 
+def test_bbo_spread_mid_and_microprice(book):
+    assert book.spread == Decimal("0.10")
+    assert book.mid_price == Decimal("60000.15")
+    expected = (
+        Decimal("60000.20") * Decimal("1.5")
+        + Decimal("60000.10") * Decimal("1.0")
+    ) / Decimal("2.5")
+    assert book.microprice == expected
+
+
+def test_depth_and_imbalance_support_top_n(book):
+    book.apply_update(
+        make_event(
+            bids=[["60000.05", "2.5"]],
+            asks=[["60000.25", "3.0"]],
+        )
+    )
+
+    assert book.depth(levels=1) == (Decimal("1.5"), Decimal("1.0"))
+    assert book.depth() == (Decimal("6.0"), Decimal("7.0"))
+    assert book.depth_imbalance() == Decimal("-1") / Decimal("13")
+
+
+def test_metrics_return_none_for_missing_bbo_or_empty_depth():
+    book = OrderBook("BTCUSDT")
+    assert book.spread is None
+    assert book.mid_price is None
+    assert book.microprice is None
+    assert book.depth_imbalance() is None
+
+
+def test_depth_rejects_nonpositive_level_count(book):
+    with pytest.raises(ValueError, match="levels must be positive"):
+        book.depth(levels=0)
+
+
 def test_update_adds_new_price_level(book):
     event = make_event(
         bids=[["60000.15", "2.5"]],

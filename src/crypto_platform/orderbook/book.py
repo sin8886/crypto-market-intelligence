@@ -208,3 +208,49 @@ class OrderBook:
 
         price = min(self.asks)
         return price, self.asks[price]
+
+    @property
+    def spread(self) -> Decimal | None:
+        """Best ask minus best bid, or None when either side is empty."""
+        bid, ask = self.best_bid, self.best_ask
+        if bid is None or ask is None:
+            return None
+        return ask[0] - bid[0]
+
+    @property
+    def mid_price(self) -> Decimal | None:
+        """Arithmetic midpoint of the best bid and ask."""
+        bid, ask = self.best_bid, self.best_ask
+        if bid is None or ask is None:
+            return None
+        return (bid[0] + ask[0]) / Decimal(2)
+
+    def depth(self, levels: int | None = None) -> tuple[Decimal, Decimal]:
+        """Return bid and ask quantity depth across the requested top levels."""
+        if levels is not None and levels <= 0:
+            raise ValueError("levels must be positive")
+        bid_prices = sorted(self.bids, reverse=True)
+        ask_prices = sorted(self.asks)
+        if levels is not None:
+            bid_prices = bid_prices[:levels]
+            ask_prices = ask_prices[:levels]
+        return (
+            sum((self.bids[price] for price in bid_prices), Decimal(0)),
+            sum((self.asks[price] for price in ask_prices), Decimal(0)),
+        )
+
+    def depth_imbalance(self, levels: int | None = None) -> Decimal | None:
+        """Normalized bid/ask depth imbalance in [-1, 1]."""
+        bid_depth, ask_depth = self.depth(levels)
+        total = bid_depth + ask_depth
+        if total == 0:
+            return None
+        return (bid_depth - ask_depth) / total
+
+    @property
+    def microprice(self) -> Decimal | None:
+        """Quantity-weighted BBO price, or None for empty/zero-size BBO."""
+        bid, ask = self.best_bid, self.best_ask
+        if bid is None or ask is None or bid[1] + ask[1] == 0:
+            return None
+        return (ask[0] * bid[1] + bid[0] * ask[1]) / (bid[1] + ask[1])
