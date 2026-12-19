@@ -1,0 +1,216 @@
+
+from decimal import Decimal
+from types import SimpleNamespace
+
+import pytest
+
+from crypto_platform.orderbook.book import OrderBook
+
+
+@pytest.fixture
+def snapshot():
+    return SimpleNamespace(
+        symbol="BTCUSDT",
+        last_update_id=100,
+        bids=(
+            ("60000.10", "1.5"),
+            ("60000.00", "2.0"),
+        ),
+        asks=(
+            ("60000.20", "1.0"),
+            ("60000.30", "3.0"),
+        ),
+    )
+
+
+@pytest.fixture
+def book(snapshot):
+    order_book = OrderBook(symbol="BTCUSDT")
+    order_book.load_snapshot(snapshot)
+    return order_book
+
+
+def make_event(
+    first_update_id=101,
+    final_update_id=101,
+    bids=None,
+    asks=None,
+    symbol="BTCUSDT",
+):
+    return {
+        "e": "depthUpdate",
+        "s": symbol,
+        "U": first_update_id,
+        "u": final_update_id,
+        "b": bids or [],
+        "a": asks or [],
+    }
+
+
+def test_load_snapshot_initializes_order_book(snapshot):
+    book = OrderBook(symbol="BTCUSDT")
+
+    book.load_snapshot(snapshot)
+
+    assert book.last_update_id == 100
+    assert book.is_synchronized is True
+    assert len(book.bids) == 2
+    assert len(book.asks) == 2
+
+
+def test_snapshot_uses_decimal_precision(book):
+    assert Decimal("60000.10") in book.bids
+    assert book.bids[Decimal("60000.10")] == Decimal("1.5")
+
+
+def test_snapshot_symbol_mismatch_is_rejected(snapshot):
+    book = OrderBook(symbol="ETHUSDT")
+
+    with pytest.raises(ValueError, match="symbol mismatch"):
+        book.load_snapshot(snapshot)
+
+
+def test_best_bid_and_ask(book):
+    assert book.best_bid == (
+        Decimal("60000.10"),
+        Decimal("1.5"),
+    )
+    assert book.best_ask == (
+        Decimal("60000.20"),
+        Decimal("1.0"),
+    )
+
+
+def test_update_adds_new_price_level(book):
+    event = make_event(
+        bids=[["60000.15", "2.5"]],
+    )
+
+    book.apply_update(event)
+
+    assert book.bids[Decimal("60000.15")] == Decimal("2.5")
+    assert book.last_update_id == 101
+
+
+def test_update_changes_existing_quantity(book):
+    event = make_event(
+        bids=[["60000.10", "4.0"]],
+    )
+
+    book.apply_update(event)
+
+    assert book.bids[Decimal("60000.10")] == Decimal("4.0")
+
+
+def test_zero_quantity_removes_price_level(book):
+    event = make_event(
+        bids=[["60000.10", "0"]],
+    )
+
+    book.apply_update(event)
+
+    assert Decimal("60000.10") not in book.bids
+
+
+def test_ask_update(book):
+    event = make_event(
+        asks=[["60000.20", "5.0"]],
+    )
+
+    book.apply_update(event)
+
+    assert book.asks[Decimal("60000.20")] == Decimal("5.0")
+
+
+def test_stale_event_is_ignored(book):
+    event = make_event(
+        first_update_id=99,
+        final_update_id=100,
+        bids=[["60000.10", "9.0"]],
+    )
+
+    book.apply_update(event)
+
+    assert book.bids[Decimal("60000.10")] == Decimal("1.5")
+    assert book.last_update_id == 100
+
+
+def test_sequence_gap_invalidates_order_book(book):
+    event = make_event(
+        first_update_id=102,
+        final_update_id=102,
+    )
+
+    with pytest.raises(RuntimeError, match="sequence gap"):
+        book.apply_update(event)
+
+    assert book.is_synchronized is False
+
+
+def test_unsynchronized_book_rejects_updates():
+    book = OrderBook(symbol="BTCUSDT")
+
+    with pytest.raises(RuntimeError, match="not synchronized"):
+        book.apply_update(make_event())
+
+
+def test_update_symbol_mismatch_is_rejected(book):
+    event = make_event(symbol="ETHUSDT")
+
+    with pytest.raises(ValueError, match="symbol mismatch"):
+        book.apply_update(event)
+
+
+@pytest.mark.parametrize(
+    ("price", "quantity"),
+    [
+        ("0", "1"),
+        ("-1", "1"),
+        ("60000", "-1"),
+        ("NaN", "1"),
+        ("Infinity", "1"),
+    ],
+)
+def test_invalid_update_values_are_rejected(book, price, quantity):
+    event = make_event(
+        bids=[[price, quantity]],
+    )
+
+    with pytest.raises(ValueError):
+        book.apply_update(event)
+
+
+def test_invalid_update_does_not_partially_modify_book(book):
+    original_bids = book.bids.copy()
+    original_update_id = book.last_update_id
+
+    event = make_event(
+        bids=[
+            ["60000.15", "2.0"],
+            ["invalid", "3.0"],
+        ],
+    )
+
+    with pytest.raises(ValueError):
+        book.apply_update(event)
+
+    assert book.bids == original_bids
+    assert book.last_update_id == original_update_id
+
+def test_invalid_ask_does_not_partially_modify_bids(book):
+    original_bids = book.bids.copy()
+    original_asks = book.asks.copy()
+    original_update_id = book.last_update_id
+
+    event = make_event(
+        bids=[["60000.15", "2.0"]],
+        asks=[["invalid", "3.0"]],
+    )
+
+    with pytest.raises(ValueError):
+        book.apply_update(event)
+
+    assert book.bids == original_bids
+    assert book.asks == original_asks
+    assert book.last_update_id == original_update_id
+    assert book.is_synchronized is True
