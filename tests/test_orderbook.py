@@ -116,6 +116,17 @@ def test_update_changes_existing_quantity(book):
     assert book.bids[Decimal("60000.10")] == Decimal("4.0")
 
 
+def test_absolute_quantity_update_replaces_instead_of_adding(book):
+    book.apply_update(make_event(bids=[["60000.10", "4.0"]]))
+    book.apply_update(
+        make_event(first_update_id=102, final_update_id=102,
+                   bids=[["60000.10", "1.25"]])
+    )
+
+    assert book.bids[Decimal("60000.10")] == Decimal("1.25")
+    assert book.last_update_id == 102
+
+
 def test_zero_quantity_removes_price_level(book):
     event = make_event(
         bids=[["60000.10", "0"]],
@@ -147,6 +158,38 @@ def test_stale_event_is_ignored(book):
 
     assert book.bids[Decimal("60000.10")] == Decimal("1.5")
     assert book.last_update_id == 100
+
+
+def test_duplicate_event_is_ignored(book):
+    event = make_event(bids=[["60000.10", "4.0"]])
+    book.apply_update(event)
+    book.apply_update(event)
+
+    assert book.bids[Decimal("60000.10")] == Decimal("4.0")
+    assert book.last_update_id == 101
+
+
+def test_overlapping_event_is_applied_once_without_gap(book):
+    book.apply_update(make_event(first_update_id=100, final_update_id=101))
+    book.apply_update(
+        make_event(first_update_id=101, final_update_id=102,
+                   asks=[["60000.20", "2.5"]])
+    )
+
+    assert book.asks[Decimal("60000.20")] == Decimal("2.5")
+    assert book.last_update_id == 102
+
+
+def test_best_levels_are_price_sorted_independent_of_insertion_order(book):
+    book.apply_update(
+        make_event(
+            bids=[["60000.15", "1"], ["60000.25", "2"]],
+            asks=[["60000.40", "1"], ["60000.10", "2"]],
+        )
+    )
+
+    assert book.best_bid == (Decimal("60000.25"), Decimal("2"))
+    assert book.best_ask == (Decimal("60000.10"), Decimal("2"))
 
 
 def test_sequence_gap_invalidates_order_book(book):
