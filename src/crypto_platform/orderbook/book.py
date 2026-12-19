@@ -22,6 +22,7 @@ class OrderBook:
     symbol: str
     bids: dict[Decimal, Decimal] = field(default_factory=dict)
     asks: dict[Decimal, Decimal] = field(default_factory=dict)
+    snapshot_update_id: int | None = None
     last_update_id: int | None = None
     state: OrderBookState = OrderBookState.EMPTY
 
@@ -48,6 +49,7 @@ class OrderBook:
 
         self.bids = bids
         self.asks = asks
+        self.snapshot_update_id = snapshot.last_update_id
         self.last_update_id = snapshot.last_update_id
         self.state = OrderBookState.SYNCHRONIZED
 

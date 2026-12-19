@@ -89,7 +89,7 @@ class SnapshotSynchronizer:
                 try:
                     self.order_book.apply_update(event)
                 except Exception:
-                    self.order_book.is_synchronized = False
+                    self.order_book.invalidate()
                     raise
 
                 self._synchronized = True
@@ -97,7 +97,7 @@ class SnapshotSynchronizer:
 
         except Exception:
             self._synchronized = False
-            self.order_book.is_synchronized = False
+            self.order_book.invalidate()
 
             try:
                 await self.close()
@@ -117,7 +117,7 @@ class SnapshotSynchronizer:
             self.order_book.apply_update(event)
         except Exception:
             self._synchronized = False
-            self.order_book.is_synchronized = False
+            self.order_book.invalidate()
             raise
 
     async def _receive_depth_events(self) -> None:
@@ -223,4 +223,4 @@ class SnapshotSynchronizer:
             await self.websocket_client.close()
         finally:
             self._synchronized = False
-            self.order_book.is_synchronized = False
+            self.order_book.invalidate()

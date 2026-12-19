@@ -76,6 +76,7 @@ async def _test_synchronize_applies_snapshot_and_bridge_event():
 
         assert result is book
         assert book.is_synchronized is True
+        assert book.snapshot_update_id == 100
         assert book.last_update_id == 101
         assert book.bids[Decimal("60000.00")] == Decimal("3.0")
     finally:
