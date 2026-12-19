@@ -216,6 +216,36 @@ def test_overlapping_event_is_applied_once_without_gap(book):
     assert book.last_update_id == 102
 
 
+def test_out_of_order_stale_event_after_newer_update_is_ignored(book):
+    book.apply_update(make_event(101, 103, bids=[["60000.10", "7"]]))
+    book.apply_update(make_event(101, 102, bids=[["60000.10", "9"]]))
+
+    assert book.bids[Decimal("60000.10")] == Decimal("7")
+    assert book.last_update_id == 103
+
+
+def test_missing_update_invalidates_and_snapshot_restart_recovers(book, snapshot):
+    with pytest.raises(RuntimeError, match="sequence gap"):
+        book.apply_update(make_event(103, 104))
+    assert book.state is OrderBookState.INVALID
+    with pytest.raises(RuntimeError, match="not synchronized"):
+        book.apply_update(make_event(101, 101))
+
+    book.load_snapshot(snapshot)
+    assert book.state is OrderBookState.SYNCHRONIZED
+    assert book.last_update_id == snapshot.last_update_id
+
+
+def test_repeated_duplicate_events_do_not_change_book(book):
+    event = make_event(101, 102, asks=[["60000.20", "8.0"]])
+    book.apply_update(event)
+    state = book.bids.copy(), book.asks.copy(), book.last_update_id
+    for _ in range(3):
+        book.apply_update(event)
+
+    assert (book.bids, book.asks, book.last_update_id) == state
+
+
 def test_best_levels_are_price_sorted_independent_of_insertion_order(book):
     book.apply_update(
         make_event(
