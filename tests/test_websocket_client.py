@@ -6,6 +6,7 @@ import pytest
 from crypto_platform.clients.websocket_client import (
     BinanceWebSocketClient,
     MarketStreamMessage,
+    classify_connection_error,
 )
 
 
@@ -262,3 +263,103 @@ def test_receive_requires_connection():
             await client.receive()
 
     run_async(scenario())
+
+
+def test_iter_forever_reconnects_after_network_disconnect(monkeypatch):
+    class FakeConnection:
+        def __init__(self, fail):
+            self.fail = fail
+            self.closed = False
+
+        async def recv(self):
+            if self.fail:
+                raise OSError("network unavailable")
+            return make_trade_message()
+
+        async def close(self):
+            self.closed = True
+
+    connections = []
+
+    async def fake_connect(uri, **kwargs):
+        connection = FakeConnection(fail=not connections)
+        connections.append(connection)
+        return connection
+
+    async def no_wait(_delay):
+        return None
+
+    async def scenario():
+        monkeypatch.setattr(
+            "crypto_platform.clients.websocket_client.websockets.connect",
+            fake_connect,
+        )
+        monkeypatch.setattr(
+            "crypto_platform.clients.websocket_client.asyncio.sleep", no_wait
+        )
+        client = BinanceWebSocketClient(reconnect_min_delay=0.01)
+        messages = client.iter_forever()
+
+        message = await anext(messages)
+        assert message.event_type == "trade"
+        assert len(connections) == 2
+        assert connections[0].closed
+        assert client.last_error_category == "network_error"
+
+        await client.close()
+        await messages.aclose()
+
+    run_async(scenario())
+
+
+def test_iter_forever_rotates_idle_connection(monkeypatch):
+    class FakeConnection:
+        def __init__(self, idle):
+            self.closed = False
+            self.idle = idle
+
+        async def recv(self):
+            if self.idle:
+                await asyncio.sleep(1)
+            return make_trade_message()
+
+        async def close(self):
+            self.closed = True
+
+    connections = []
+
+    async def fake_connect(uri, **kwargs):
+        connection = FakeConnection(idle=not connections)
+        connections.append(connection)
+        return connection
+
+    async def scenario():
+        monkeypatch.setattr(
+            "crypto_platform.clients.websocket_client.websockets.connect",
+            fake_connect,
+        )
+        client = BinanceWebSocketClient(rotation_interval=0.01)
+        messages = client.iter_forever()
+
+        message = await asyncio.wait_for(anext(messages), timeout=1)
+        assert message.event_type == "trade"
+        assert len(connections) == 2
+        assert connections[0].closed
+
+        await client.close()
+        await messages.aclose()
+
+    run_async(scenario())
+
+
+@pytest.mark.parametrize(
+    ("error", "category"),
+    [
+        (OSError("network"), "network_error"),
+        (TimeoutError("timeout"), "timeout"),
+        (ValueError("bad payload"), "invalid_message"),
+        (RuntimeError("unexpected"), "unexpected_error"),
+    ],
+)
+def test_classifies_connection_errors(error, category):
+    assert classify_connection_error(error) == category
