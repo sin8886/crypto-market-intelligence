@@ -36,8 +36,9 @@ class RawArchiveWriter:
         self._records: list[bytes] = []
         self._size = 0
         self._closed = False
+        self._offsets: dict[tuple[str, int], list[int]] = {}
 
-    def write(self, record: dict[str, Any]) -> None:
+    def write(self, record: dict[str, Any]) -> Path | None:
         if self._closed:
             raise RuntimeError("archive writer is closed")
         partition = self._partition_for(record)
@@ -51,8 +52,14 @@ class RawArchiveWriter:
             self._partition = partition
         self._records.append(line)
         self._size += len(line)
+        topic = record.get("kafka_topic")
+        partition_id = record.get("kafka_partition")
+        offset = record.get("kafka_offset")
+        if isinstance(topic, str) and isinstance(partition_id, int) and isinstance(offset, int):
+            self._offsets.setdefault((topic, partition_id), []).append(offset)
         if len(self._records) >= self.max_records or self._size >= self.max_bytes:
-            self.commit()
+            return self.commit()
+        return None
 
     def commit(self) -> Path | None:
         if not self._records or self._partition is None:
@@ -81,6 +88,15 @@ class RawArchiveWriter:
                 "records": len(self._records),
                 "compressed_bytes": target.stat().st_size,
                 "uncompressed_bytes": len(payload),
+                "kafka_offsets": [
+                    {
+                        "topic": topic,
+                        "partition": partition_id,
+                        "first_offset": min(offsets),
+                        "last_offset": max(offsets),
+                    }
+                    for (topic, partition_id), offsets in sorted(self._offsets.items())
+                ],
                 "committed_at": datetime.now(UTC).isoformat(),
             }
             manifest = partition / "manifest.jsonl"
@@ -93,6 +109,7 @@ class RawArchiveWriter:
             raise
         self._records.clear()
         self._size = 0
+        self._offsets.clear()
         self._partition = None
         return target
 
