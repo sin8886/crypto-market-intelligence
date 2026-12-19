@@ -6,6 +6,7 @@ import csv
 import gzip
 import hashlib
 import json
+import os
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -110,16 +111,45 @@ def process_raw_file(source: str | Path, output_dir: str | Path) -> dict[str, An
             )
 
     source_id = source_path.stem.removesuffix(".jsonl")
-    dwd_path = target_dir / f"{source_id}.dwd.parquet"
     quarantine_path = target_dir / f"{source_id}.quarantine.jsonl"
     report_path = target_dir / f"{source_id}.processing.json"
     csv_report_path = target_dir / f"{source_id}.quality.csv"
 
-    # Explicit column construction supports empty batches and stable schemas.
-    dwd_frame = pl.DataFrame(normalized, infer_schema_length=None) if normalized else pl.DataFrame()
-    temp_path = dwd_path.with_suffix(".parquet.tmp")
-    dwd_frame.write_parquet(temp_path)
-    temp_path.replace(dwd_path)
+    # Partition once per input batch to avoid one-file-per-row small-file growth.
+    dwd_files: list[dict[str, Any]] = []
+    if normalized:
+        grouped: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+        for row in normalized:
+            received = datetime.fromisoformat(row["received_at"])
+            key = (received.strftime("%Y-%m-%d"), row["symbol"], row["event_type"])
+            grouped.setdefault(key, []).append(row)
+        for (date_part, symbol, event_type), partition_rows in grouped.items():
+            partition = (
+                target_dir / f"date={date_part}" / f"symbol={symbol}"
+                / f"event_type={event_type}"
+            )
+            partition.mkdir(parents=True, exist_ok=True)
+            dwd_path = partition / f"{source_id}.parquet"
+            temp_path = partition / f".{source_id}.parquet.tmp"
+            pl.DataFrame(partition_rows, infer_schema_length=None).write_parquet(
+                temp_path, compression="zstd"
+            )
+            temp_path.replace(dwd_path)
+            readback = pl.read_parquet(dwd_path)
+            expected = len(partition_rows)
+            if readback.height != expected:
+                raise RuntimeError("Parquet readback row count mismatch")
+            dwd_files.append(
+                {
+                    "file": str(dwd_path.relative_to(target_dir)).replace("\\", "/"),
+                    "sha256": hashlib.sha256(dwd_path.read_bytes()).hexdigest(),
+                    "rows": expected,
+                    "bytes": dwd_path.stat().st_size,
+                    "compression": "zstd",
+                }
+            )
+    else:
+        dwd_files = []
     quarantine_text = "".join(
         json.dumps(item, ensure_ascii=False, separators=(",", ":")) + "\n"
         for item in quarantined
@@ -148,13 +178,44 @@ def process_raw_file(source: str | Path, output_dir: str | Path) -> dict[str, An
         "event_counts": event_counts,
         "duplicate_counts": duplicate_counts,
         "reason_code_counts": reason_counts,
-        "dwd_file": dwd_path.name,
+        "dwd_files": dwd_files,
+        "dwd_row_count_reconciled": sum(item["rows"] for item in dwd_files)
+        == len(normalized),
         "quarantine_file": quarantine_path.name,
         "schema_version": DWD_SCHEMA_VERSION,
     }
     report_path.write_text(
         json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
+    manifest_path = target_dir / "manifest.jsonl"
+    entries = []
+    if manifest_path.exists():
+        entries = [
+            json.loads(line)
+            for line in manifest_path.read_text(encoding="utf-8").splitlines()
+            if line
+        ]
+    entries = [
+        entry
+        for entry in entries
+        if entry.get("source_file") != source_path.name
+    ]
+    entries.append(
+        {
+            "source_file": source_path.name,
+            "source_sha256": source_hash,
+            "dwd_files": dwd_files,
+            "normalized_rows": len(normalized),
+            "quarantined_rows": len(quarantined),
+            "schema_version": DWD_SCHEMA_VERSION,
+        }
+    )
+    manifest_tmp = manifest_path.with_suffix(".jsonl.tmp")
+    manifest_tmp.write_text(
+        "".join(json.dumps(entry, separators=(",", ":")) + "\n" for entry in entries),
+        encoding="utf-8",
+    )
+    os.replace(manifest_tmp, manifest_path)
     with csv_report_path.open("w", encoding="utf-8", newline="") as output:
         writer = csv.writer(output)
         writer.writerow(["metric", "event_type_or_reason", "count"])

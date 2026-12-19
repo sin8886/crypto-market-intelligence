@@ -40,7 +40,7 @@ def test_processes_raw_idempotently_marks_duplicates_and_quarantines(tmp_path):
     original_hash = hashlib.sha256(source.read_bytes()).hexdigest()
 
     first = process_raw_file(source, output)
-    dwd_path = output / first["dwd_file"]
+    dwd_path = output / first["dwd_files"][0]["file"]
     rows = pl.read_parquet(dwd_path).to_dicts()
     quarantine = (output / first["quarantine_file"]).read_text().splitlines()
     second = process_raw_file(source, output)
@@ -53,6 +53,8 @@ def test_processes_raw_idempotently_marks_duplicates_and_quarantines(tmp_path):
     assert len(quarantine) == 1
     assert (output / "raw.quality.csv").exists()
     assert second == first
+    assert first["dwd_row_count_reconciled"] is True
+    assert len((output / "manifest.jsonl").read_text().splitlines()) == 1
     assert hashlib.sha256(source.read_bytes()).hexdigest() == original_hash
 
 
