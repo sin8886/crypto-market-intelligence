@@ -1,5 +1,6 @@
 services:
   flink-jobmanager:
+    profiles: ["flink", "examples"]
     image: crypto-flink:1.20.1-kafka-3.3.0
     build:
       context: ./flink-job
@@ -26,6 +27,7 @@ services:
     restart: unless-stopped
 
   flink-taskmanager:
+    profiles: ["flink", "examples"]
     image: crypto-flink:1.20.1-kafka-3.3.0
     build:
       context: ./flink-job
@@ -47,6 +49,7 @@ services:
     restart: unless-stopped
 
   flink-example-submit:
+    profiles: ["examples"]
     image: flink:1.20.1-scala_2.12-java17
     depends_on:
       flink-jobmanager:
@@ -135,7 +138,151 @@ services:
         /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --list
     restart: "no"
 
+  market-collector:
+    profiles: ["pipeline", "collector"]
+    image: crypto-platform:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["python", "scripts/ingest/binance_kafka_collector.py"]
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      MARKET_SYMBOLS: ${MARKET_SYMBOLS:-BTCUSDT,ETHUSDT}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    depends_on:
+      kafka:
+        condition: service_healthy
+    mem_limit: 512m
+    cpus: 0.5
+    restart: unless-stopped
+
+  orderbook-state-publisher:
+    profiles: ["pipeline", "orderbook"]
+    image: crypto-platform:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["python", "scripts/ingest/orderbook_state_publisher.py"]
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      MARKET_SYMBOLS: ${MARKET_SYMBOLS:-BTCUSDT,ETHUSDT}
+      BOOK_PUBLISH_INTERVAL_SECONDS: ${BOOK_PUBLISH_INTERVAL_SECONDS:-1}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    depends_on:
+      kafka:
+        condition: service_healthy
+    mem_limit: 768m
+    cpus: 0.75
+    restart: unless-stopped
+
+  kafka-archive-consumer:
+    profiles: ["pipeline", "archive"]
+    image: crypto-platform:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["python", "scripts/ingest/kafka_raw_archive_consumer.py"]
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      RAW_ARCHIVE_ROOT: /app/data/raw/archive
+      DWD_OUTPUT_ROOT: /app/data/processed/dwd
+      RAW_ARCHIVE_FLUSH_INTERVAL_SECONDS: ${RAW_ARCHIVE_FLUSH_INTERVAL_SECONDS:-5}
+    volumes:
+      - raw-archive-data:/app/data/raw/archive
+      - dwd-data:/app/data/processed/dwd
+    depends_on:
+      kafka:
+        condition: service_healthy
+    mem_limit: 1g
+    cpus: 1.0
+    restart: unless-stopped
+
+  clickhouse-dwd-consumer:
+    profiles: ["pipeline", "dwd"]
+    image: crypto-platform:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["python", "scripts/ingest/clickhouse_dwd_consumer.py"]
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      CLICKHOUSE_HTTP_URL: http://clickhouse:8123
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-crypto}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-crypto-local}
+    depends_on:
+      kafka:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+    mem_limit: 512m
+    cpus: 0.5
+    restart: unless-stopped
+
+  clickhouse-analytics-consumer:
+    profiles: ["pipeline", "analytics"]
+    image: crypto-platform:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["python", "scripts/ingest/clickhouse_analytics_consumer.py"]
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      CLICKHOUSE_HTTP_URL: http://clickhouse:8123
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-crypto}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-crypto-local}
+    depends_on:
+      kafka:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+    mem_limit: 768m
+    cpus: 0.75
+    restart: unless-stopped
+
+  market-api:
+    profiles: ["pipeline", "api"]
+    image: crypto-platform:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command:
+      - python
+      - -m
+      - uvicorn
+      - crypto_platform.api.main:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      CLICKHOUSE_HTTP_URL: http://clickhouse:8123
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-crypto}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-crypto-local}
+      RAW_ARCHIVE_ROOT: /app/data/raw/archive
+      API_CORS_ORIGINS: ${API_CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
+    volumes:
+      - raw-archive-data:/app/data/raw/archive:ro
+    depends_on:
+      kafka:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+    mem_limit: 768m
+    cpus: 0.75
+    restart: unless-stopped
+
 volumes:
   kafka-data:
   flink-checkpoints:
   clickhouse-data:
+  raw-archive-data:
+  dwd-data:

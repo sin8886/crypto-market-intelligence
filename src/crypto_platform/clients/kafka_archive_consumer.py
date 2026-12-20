@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -25,13 +26,17 @@ class KafkaArchiveConsumer:
         bootstrap_servers: str = "localhost:9092",
         group_id: str = "raw-archive",
         batch_size: int = 500,
+        flush_interval_seconds: float = 5.0,
         consumer_factory: Callable[..., Any] | None = None,
     ) -> None:
         if batch_size <= 0:
             raise ValueError("batch_size must be positive")
+        if flush_interval_seconds <= 0:
+            raise ValueError("flush_interval_seconds must be positive")
         self.raw_root = Path(raw_root)
         self.dwd_root = Path(dwd_root)
         self.batch_size = batch_size
+        self.flush_interval_seconds = flush_interval_seconds
         if consumer_factory is None:
             from aiokafka import AIOKafkaConsumer, TopicPartition
 
@@ -120,8 +125,25 @@ class KafkaArchiveConsumer:
             self._pending.clear()
 
     async def run(self) -> None:
-        async for message in self.consumer:
-            await self.process_message(message)
+        stop_flush = asyncio.Event()
+
+        async def flush_periodically() -> None:
+            while not stop_flush.is_set():
+                try:
+                    await asyncio.wait_for(
+                        stop_flush.wait(), timeout=self.flush_interval_seconds
+                    )
+                except TimeoutError:
+                    await self.flush()
+
+        flush_task = asyncio.create_task(flush_periodically())
+        try:
+            async for message in self.consumer:
+                await self.process_message(message)
+        finally:
+            stop_flush.set()
+            flush_task.cancel()
+            await asyncio.gather(flush_task, return_exceptions=True)
 
     def disk_usage_bytes(self) -> int:
         return sum(path.stat().st_size for path in self.raw_root.rglob("*") if path.is_file())

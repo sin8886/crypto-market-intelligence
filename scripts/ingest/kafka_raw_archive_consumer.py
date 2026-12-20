@@ -18,6 +18,7 @@ async def main() -> None:
         dwd_root,
         bootstrap_servers=os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092"),
         group_id=os.getenv("RAW_ARCHIVE_GROUP_ID", "raw-archive"),
+        flush_interval_seconds=float(os.getenv("RAW_ARCHIVE_FLUSH_INTERVAL_SECONDS", "5")),
     )
     loop = asyncio.get_running_loop()
     stop_requested = asyncio.Event()

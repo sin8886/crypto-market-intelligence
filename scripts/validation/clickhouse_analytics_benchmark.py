@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import statistics
 import time
@@ -31,7 +32,9 @@ def main() -> None:
     try:
         _prepare_tables(client)
         threshold = datetime.now(UTC).replace(microsecond=0) - timedelta(hours=1)
+        seed_started = time.perf_counter()
         _seed(client)
+        seed_seconds = time.perf_counter() - seed_started
         before = _measure(client, BASELINE, threshold, 5)
         after = _measure(client, OPTIMIZED, threshold, 5)
         if any(
@@ -48,6 +51,8 @@ def main() -> None:
             json.dumps(
                 {
                     "dataset_rows_per_table": ROWS,
+                    "seed_elapsed_seconds": round(seed_seconds, 3),
+                    "seed_rows_per_second_per_table": round(ROWS / seed_seconds, 2),
                     "window_filter": "all symbols, last hour",
                     "runs_per_layout": 5,
                     "before_symbol_first": before,
@@ -159,13 +164,38 @@ def _measure(
         )
     return {
         "median_wall_ms": round(statistics.median(item["wall_ms"] for item in samples), 3),
+        "p50_wall_ms": round(_percentile([item["wall_ms"] for item in samples], 0.50), 3),
+        "p95_wall_ms": round(_percentile([item["wall_ms"] for item in samples], 0.95), 3),
         "median_server_ms": round(statistics.median(item["server_ms"] for item in samples), 3),
+        "p50_server_ms": round(_percentile([item["server_ms"] for item in samples], 0.50), 3),
+        "p95_server_ms": round(_percentile([item["server_ms"] for item in samples], 0.95), 3),
         "median_rows_read": int(statistics.median(item["rows_read"] for item in samples)),
         "median_bytes_read": int(statistics.median(item["bytes_read"] for item in samples)),
+        "table_bytes_on_disk": _table_disk_bytes(client, table),
         "result_rows": len(result),
         "result_trades": sum(row["trades"] for row in result),
         "result_volume": sum((row["volume"] for row in result), Decimal(0)),
     }
+
+
+def _table_disk_bytes(client: httpx.Client, table: str) -> int:
+    response = _run_query(
+        client,
+        "SELECT sum(bytes_on_disk) AS bytes FROM system.parts "
+        f"WHERE active AND database = 'market_ads' AND table = '{table.split('.')[-1]}' "
+        "FORMAT JSONEachRow",
+    )
+    return int(json.loads(response.text).get("bytes") or 0)
+
+
+def _percentile(values: list[float], quantile: float) -> float:
+    """Return the nearest-rank percentile, including for small repeat counts."""
+    if not values:
+        raise ValueError("percentile requires at least one value")
+    if not 0 <= quantile <= 1:
+        raise ValueError("quantile must be between zero and one")
+    ordered = sorted(values)
+    return ordered[max(0, math.ceil(quantile * len(ordered)) - 1)]
 
 
 def _run_query(client: httpx.Client, query: str) -> httpx.Response:

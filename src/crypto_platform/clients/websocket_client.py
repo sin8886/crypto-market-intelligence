@@ -46,6 +46,7 @@ class BinanceWebSocketClient:
     def __init__(
         self,
         symbols: tuple[str, ...] = ("BTCUSDT", "ETHUSDT"),
+        stream_types: tuple[str, ...] = ("depth@100ms", "trade"),
         base_url: str = BASE_URL,
         ping_interval: float = 20.0,
         ping_timeout: float = 60.0,
@@ -67,8 +68,12 @@ class BinanceWebSocketClient:
             raise ValueError(
                 f"Unsupported symbols: {sorted(unsupported)}"
             )
+        supported_stream_types = {"depth@100ms", "trade", "bookTicker", "kline_1m"}
+        if not stream_types or set(stream_types) - supported_stream_types:
+            raise ValueError(f"stream_types must be selected from {sorted(supported_stream_types)}")
 
         self._symbols = normalized_symbols
+        self._stream_types = tuple(stream_types)
         self._base_url = base_url.rstrip("/")
         self._ping_interval = ping_interval
         self._ping_timeout = ping_timeout
@@ -92,10 +97,7 @@ class BinanceWebSocketClient:
         return tuple(
             stream
             for symbol in self._symbols
-            for stream in (
-                f"{symbol.lower()}@depth@100ms",
-                f"{symbol.lower()}@trade",
-            )
+            for stream in (f"{symbol.lower()}@{stream_type}" for stream_type in self._stream_types)
         )
 
     @property
@@ -238,7 +240,9 @@ class BinanceWebSocketClient:
         expected_event_type = {
             "depth": "depthUpdate",
             "trade": "trade",
-        }.get(parts[1])
+            "bookticker": "bookTicker",
+            "kline_1m": "kline",
+        }.get(parts[1].lower())
 
         if expected_event_type is None or event_type != expected_event_type:
             raise ValueError(
