@@ -22,6 +22,10 @@ htmlcov/
 .mypy_cache/
 .pyright/
 
+# Flink Maven build output
+flink-job/target/
+flink-job/D*/
+
 # Environment variables and secrets
 .env
 .env.*

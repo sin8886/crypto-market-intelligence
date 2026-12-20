@@ -1,6 +1,9 @@
 services:
   flink-jobmanager:
-    image: flink:1.20.1-scala_2.12-java17
+    image: crypto-flink:1.20.1-kafka-3.3.0
+    build:
+      context: ./flink-job
+      dockerfile: Dockerfile
     hostname: flink-jobmanager
     command: jobmanager
     ports:
@@ -23,7 +26,10 @@ services:
     restart: unless-stopped
 
   flink-taskmanager:
-    image: flink:1.20.1-scala_2.12-java17
+    image: crypto-flink:1.20.1-kafka-3.3.0
+    build:
+      context: ./flink-job
+      dockerfile: Dockerfile
     command: taskmanager
     depends_on:
       flink-jobmanager:
@@ -32,11 +38,11 @@ services:
       FLINK_PROPERTIES: |
         jobmanager.rpc.address: flink-jobmanager
         taskmanager.numberOfTaskSlots: 2
-        taskmanager.memory.process.size: 768m
+        taskmanager.memory.process.size: 1536m
         state.checkpoints.dir: file:///opt/flink/checkpoints
     volumes:
       - flink-checkpoints:/opt/flink/checkpoints
-    mem_limit: 1g
+    mem_limit: 2g
     cpus: 1.0
     restart: unless-stopped
 
