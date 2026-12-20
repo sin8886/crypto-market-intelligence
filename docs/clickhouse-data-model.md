@@ -60,8 +60,10 @@ tables and loading path are introduced in following days.
 ## DDL
 
 The idempotent bootstrap DDL is `clickhouse/init/001_layers.sql`. The Day 32
-DWD schemas are in `clickhouse/init/002_dwd.sql`; Day 33 DWS/ADS schemas are in
-`clickhouse/init/003_dws_ads.sql`. ClickHouse's official
+DWD schemas are in `clickhouse/init/002_dwd.sql`; Day 33 DWS/ADS schemas and
+the Day 34 time projections are in `clickhouse/init/003_dws_ads.sql`.
+`clickhouse/init/004_analytics_time_projection.sql` applies the projection
+migration to an existing Day 33 volume. ClickHouse's official
 container runs SQL scripts mounted under `/docker-entrypoint-initdb.d` when it
 initializes an empty data directory. Since the Day 31 named volume already
 exists, apply the new DWD DDL manually:
@@ -222,3 +224,47 @@ PYTHONPATH=src python -c 'from crypto_platform.storage.clickhouse_analytics impo
 The result has `matches: true` when DWS and ADS deduplicated row counts,
 aggregate trade counts, base quantities, and quote volume agree. The smoke
 script writes a small unique `DAY33TEST` row and leaves it for inspection.
+
+## Query layout optimization and benchmark (Day 34)
+
+The original `ORDER BY (symbol, window_type, window_start)` remains the primary
+layout because per-symbol chart/history queries filter by symbol and time. A
+market-wide recent-window query filters by time without a symbol; the time field
+is last in that primary key. Day 34 adds a `by_window_start` projection to the
+DWS and ADS trade-window tables, ordered by `(window_start, symbol, window_type)`.
+ClickHouse can now prune time ranges for the market-wide query while retaining
+the original layout for per-symbol reads. The projection stores only columns
+used by the overview query. Since these are `ReplacingMergeTree` tables, their
+`deduplicate_merge_projection_mode` is `rebuild` so replacement merges keep
+projection parts consistent.
+
+For an existing local volume, apply the additive migration:
+
+```bash
+docker compose exec -T clickhouse clickhouse-client \
+  --user "${CLICKHOUSE_USER:-crypto}" \
+  --password "${CLICKHOUSE_PASSWORD:-crypto-local}" \
+  --multiquery < clickhouse/init/004_analytics_time_projection.sql
+```
+
+The benchmark creates two temporary tables with the same 100,800 generated
+window rows, measures the original symbol-first layout and the time projection
+for the same all-symbol last-hour query, checks that results match, and drops
+both tables. It warms each layout and reports the median of five measured runs:
+
+```bash
+PYTHONPATH=src python scripts/validation/clickhouse_analytics_benchmark.py
+```
+
+Measured locally against ClickHouse 26.11.25.11:
+
+| Layout | Median rows read | Median bytes read | Median server time | Result |
+|---|---:|---:|---:|---|
+| Symbol-first primary key | 100,800 | 2,524,295 | 5.630 ms | 200 symbols, 10,786 trades, volume 5,964.09 |
+| Time-first projection | 10,800 | 274,208 | 3.537 ms | Same aggregates |
+
+This run reduced rows read by 9.33x and bytes read by about 89%. Wall time was
+15.927 ms versus 15.491 ms on the local Docker host, so latency differences at
+this small scale are noisy; scanned rows/bytes show the projection pruning
+effect more reliably. The benchmark output is regenerated on each run and
+depends on local CPU, disk, and cache state.

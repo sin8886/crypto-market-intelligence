@@ -15,11 +15,17 @@ CREATE TABLE IF NOT EXISTS market_dws.trade_window_metrics
     source_topic LowCardinality(String),
     source_partition UInt16,
     source_offset UInt64,
-    ingested_at DateTime64(3, 'UTC') DEFAULT now64(3, 'UTC')
+    ingested_at DateTime64(3, 'UTC') DEFAULT now64(3, 'UTC'),
+    PROJECTION by_window_start
+    (
+        SELECT symbol, window_type, window_start, trade_count, base_quantity, quote_volume
+        ORDER BY (window_start, symbol, window_type)
+    )
 )
 ENGINE = ReplacingMergeTree(ingested_at)
 PARTITION BY toYYYYMM(window_start)
-ORDER BY (symbol, window_type, window_start);
+ORDER BY (symbol, window_type, window_start)
+SETTINGS deduplicate_merge_projection_mode = 'rebuild';
 
 CREATE TABLE IF NOT EXISTS market_dws.book_metrics
 (
@@ -64,11 +70,17 @@ CREATE TABLE IF NOT EXISTS market_ads.trade_window_overview
     source_topic LowCardinality(String),
     source_partition UInt16,
     source_offset UInt64,
-    ingested_at DateTime64(3, 'UTC') DEFAULT now64(3, 'UTC')
+    ingested_at DateTime64(3, 'UTC') DEFAULT now64(3, 'UTC'),
+    PROJECTION by_window_start
+    (
+        SELECT symbol, window_type, window_start, trade_count, base_quantity, quote_volume
+        ORDER BY (window_start, symbol, window_type)
+    )
 )
 ENGINE = ReplacingMergeTree(ingested_at)
 PARTITION BY toYYYYMM(window_start)
-ORDER BY (symbol, window_type, window_start);
+ORDER BY (symbol, window_type, window_start)
+SETTINGS deduplicate_merge_projection_mode = 'rebuild';
 
 CREATE TABLE IF NOT EXISTS market_ads.latest_book_metrics
 (
