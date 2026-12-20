@@ -101,7 +101,7 @@ services:
     entrypoint: ["/bin/bash", "-ec"]
     command:
       - |
-        for topic in market.depth.raw market.trade.raw market.bookticker.raw market.kline.raw market.book.state market.metrics market.events.valid market.quarantine.raw; do
+        for topic in market.depth.raw market.trade.raw market.bookticker.raw market.kline.raw market.book.state market.metrics market.events.valid market.quarantine.raw market.trade.aggregate; do
           /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic "$$topic" --partitions 2 --replication-factor 1
         done
         /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --list

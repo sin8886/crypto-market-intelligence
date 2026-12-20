@@ -3,8 +3,15 @@ package com.crypto;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.io.Serializable;
+import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.Instant;
+import org.apache.flink.api.common.functions.AggregateFunction;
+import org.apache.flink.api.common.state.MapState;
+import org.apache.flink.api.common.state.MapStateDescriptor;
+import org.apache.flink.api.common.state.StateTtlConfig;
+import org.apache.flink.configuration.Configuration;
 import org.apache.flink.api.common.eventtime.WatermarkStrategy;
 import org.apache.flink.api.common.serialization.SimpleStringSchema;
 import org.apache.flink.connector.kafka.sink.KafkaRecordSerializationSchema;
@@ -14,13 +21,21 @@ import org.apache.flink.connector.kafka.source.enumerator.initializer.OffsetsIni
 import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.datastream.SingleOutputStreamOperator;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
+import org.apache.flink.streaming.api.functions.KeyedProcessFunction;
 import org.apache.flink.streaming.api.functions.ProcessFunction;
+import org.apache.flink.streaming.api.functions.windowing.ProcessWindowFunction;
+import org.apache.flink.streaming.api.windowing.assigners.TumblingEventTimeWindows;
+import org.apache.flink.streaming.api.windowing.assigners.TumblingProcessingTimeWindows;
+import org.apache.flink.streaming.api.windowing.time.Time;
+import org.apache.flink.streaming.api.windowing.windows.TimeWindow;
 import org.apache.flink.util.Collector;
 import org.apache.flink.util.OutputTag;
 
 public final class MarketValidationJob {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final OutputTag<String> BAD = new OutputTag<>("quarantine") {};
+    private static final OutputTag<String> DUPLICATE = new OutputTag<>("duplicate-trades") {};
+    private static final long WINDOW_SECONDS = 10L;
 
     public static void main(String[] args) throws Exception {
         String brokers = arg(args, "--brokers", "kafka:29092");
@@ -43,9 +58,25 @@ public final class MarketValidationJob {
                                 .withIdleness(Duration.ofSeconds(1)),
                         "market-kafka-source")
                 .process(new ValidateEvent());
-        DataStream<String> quarantine = valid.getSideOutput(BAD);
-        valid.sinkTo(sink(brokers, "market.events.valid")).name("valid-events-kafka-sink");
+        SingleOutputStreamOperator<String> deduplicated = valid
+                .keyBy(MarketValidationJob::symbol)
+                .process(new DeduplicateTrades());
+        DataStream<String> quarantine = valid.getSideOutput(BAD)
+                .union(deduplicated.getSideOutput(DUPLICATE));
+        deduplicated.sinkTo(sink(brokers, "market.events.valid")).name("valid-events-kafka-sink");
         quarantine.sinkTo(sink(brokers, "market.quarantine.raw")).name("quarantine-kafka-sink");
+
+        DataStream<String> trades = deduplicated.filter(MarketValidationJob::isTrade);
+        trades.keyBy(MarketValidationJob::symbol)
+                .window(TumblingEventTimeWindows.of(Time.seconds(WINDOW_SECONDS)))
+                .aggregate(new TradeAggregate(), new TradeWindowSummary("event_time"))
+                .sinkTo(sink(brokers, "market.trade.aggregate"))
+                .name("event-time-trade-aggregate-sink");
+        trades.keyBy(MarketValidationJob::symbol)
+                .window(TumblingProcessingTimeWindows.of(Time.seconds(WINDOW_SECONDS)))
+                .aggregate(new TradeAggregate(), new TradeWindowSummary("processing_time"))
+                .sinkTo(sink(brokers, "market.trade.aggregate"))
+                .name("processing-time-trade-aggregate-sink");
         env.execute("market-schema-validation");
     }
 
@@ -75,6 +106,22 @@ public final class MarketValidationJob {
         }
         // Invalid records must not advance the event-time watermark.
         return 0L;
+    }
+
+    private static String symbol(String raw) {
+        try {
+            return JSON.readTree(raw).path("s").asText("unknown");
+        } catch (Exception error) {
+            return "unknown";
+        }
+    }
+
+    private static boolean isTrade(String raw) {
+        try {
+            return JSON.readTree(raw).path("e").asText().equals("trade");
+        } catch (Exception error) {
+            return false;
+        }
     }
 
     private static final class ValidateEvent extends ProcessFunction<String, String> {
@@ -158,6 +205,127 @@ public final class MarketValidationJob {
             } catch (NumberFormatException error) {
                 return false;
             }
+        }
+    }
+
+    private static final class DeduplicateTrades extends KeyedProcessFunction<String, String, String> {
+        private transient MapState<Long, Boolean> seenTradeIds;
+
+        @Override
+        public void open(Configuration parameters) {
+            StateTtlConfig ttl = StateTtlConfig.newBuilder(org.apache.flink.api.common.time.Time.hours(24))
+                    .setUpdateType(StateTtlConfig.UpdateType.OnCreateAndWrite)
+                    .setStateVisibility(StateTtlConfig.StateVisibility.NeverReturnExpired)
+                    .build();
+            MapStateDescriptor<Long, Boolean> descriptor =
+                    new MapStateDescriptor<>("seen-trade-ids", Long.class, Boolean.class);
+            descriptor.enableTimeToLive(ttl);
+            seenTradeIds = getRuntimeContext().getMapState(descriptor);
+        }
+
+        @Override
+        public void processElement(String raw, Context context, Collector<String> out) throws Exception {
+            JsonNode event = JSON.readTree(raw);
+            if (!event.path("e").asText().equals("trade")) {
+                out.collect(raw);
+                return;
+            }
+            long tradeId = event.path("t").asLong();
+            if (seenTradeIds.contains(tradeId)) {
+                ObjectNode duplicate = JSON.createObjectNode();
+                duplicate.put("reason_code", "DUPLICATE_TRADE");
+                duplicate.put("error", "DUPLICATE_TRADE");
+                duplicate.put("symbol", event.path("s").asText());
+                duplicate.put("trade_id", tradeId);
+                duplicate.put("received_at", event.path("received_at").asText());
+                duplicate.put("exchange_event_time", event.path("exchange_event_time").asText());
+                duplicate.put("raw_payload", raw);
+                context.output(DUPLICATE, JSON.writeValueAsString(duplicate));
+                return;
+            }
+            seenTradeIds.put(tradeId, true);
+            out.collect(raw);
+        }
+    }
+
+    private static final class TradeAccumulator implements Serializable {
+        private static final long serialVersionUID = 1L;
+        private long tradeCount;
+        private BigDecimal baseQuantity = BigDecimal.ZERO;
+        private BigDecimal quoteVolume = BigDecimal.ZERO;
+        private BigDecimal buyAggressorQuantity = BigDecimal.ZERO;
+        private BigDecimal sellAggressorQuantity = BigDecimal.ZERO;
+    }
+
+    private static final class TradeAggregate
+            implements AggregateFunction<String, TradeAccumulator, TradeAccumulator> {
+        @Override
+        public TradeAccumulator createAccumulator() {
+            return new TradeAccumulator();
+        }
+
+        @Override
+        public TradeAccumulator add(String raw, TradeAccumulator accumulator) {
+            try {
+                JsonNode trade = JSON.readTree(raw);
+                BigDecimal price = new BigDecimal(trade.path("p").asText());
+                BigDecimal quantity = new BigDecimal(trade.path("q").asText());
+                accumulator.tradeCount++;
+                accumulator.baseQuantity = accumulator.baseQuantity.add(quantity);
+                accumulator.quoteVolume = accumulator.quoteVolume.add(price.multiply(quantity));
+                if (trade.path("m").asBoolean()) {
+                    accumulator.sellAggressorQuantity = accumulator.sellAggressorQuantity.add(quantity);
+                } else {
+                    accumulator.buyAggressorQuantity = accumulator.buyAggressorQuantity.add(quantity);
+                }
+            } catch (Exception error) {
+                throw new IllegalArgumentException("Validated trade could not be aggregated", error);
+            }
+            return accumulator;
+        }
+
+        @Override
+        public TradeAccumulator getResult(TradeAccumulator accumulator) {
+            return accumulator;
+        }
+
+        @Override
+        public TradeAccumulator merge(TradeAccumulator left, TradeAccumulator right) {
+            left.tradeCount += right.tradeCount;
+            left.baseQuantity = left.baseQuantity.add(right.baseQuantity);
+            left.quoteVolume = left.quoteVolume.add(right.quoteVolume);
+            left.buyAggressorQuantity = left.buyAggressorQuantity.add(right.buyAggressorQuantity);
+            left.sellAggressorQuantity = left.sellAggressorQuantity.add(right.sellAggressorQuantity);
+            return left;
+        }
+    }
+
+    private static final class TradeWindowSummary
+            extends ProcessWindowFunction<TradeAccumulator, String, String, TimeWindow> {
+        private final String windowType;
+
+        private TradeWindowSummary(String windowType) {
+            this.windowType = windowType;
+        }
+
+        @Override
+        public void process(
+                String symbol,
+                Context context,
+                Iterable<TradeAccumulator> aggregates,
+                Collector<String> out) throws Exception {
+            TradeAccumulator aggregate = aggregates.iterator().next();
+            ObjectNode result = JSON.createObjectNode();
+            result.put("window_type", windowType);
+            result.put("symbol", symbol);
+            result.put("window_start", Instant.ofEpochMilli(context.window().getStart()).toString());
+            result.put("window_end", Instant.ofEpochMilli(context.window().getEnd()).toString());
+            result.put("trade_count", aggregate.tradeCount);
+            result.put("base_quantity", aggregate.baseQuantity.toPlainString());
+            result.put("quote_volume", aggregate.quoteVolume.toPlainString());
+            result.put("buy_aggressor_quantity", aggregate.buyAggressorQuantity.toPlainString());
+            result.put("sell_aggressor_quantity", aggregate.sellAggressorQuantity.toPlainString());
+            out.collect(JSON.writeValueAsString(result));
         }
     }
 }

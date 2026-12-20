@@ -45,8 +45,8 @@ seconds of bounded out-of-order tolerance. Kafka partitions with no records for
 one second are marked idle so they do not hold back the shared watermark. Valid
 records keep the source fields and add `exchange_event_time` (UTC ISO-8601) and
 `received_at` (UTC ISO-8601, when Flink processes the record). A valid record
-whose event time is at or
-behind the current watermark is sent to `market.quarantine.raw` with reason
+whose event time is at or behind the current watermark is sent to
+`market.quarantine.raw` with reason
 code `LATE_EVENT`; late records are not silently discarded. Invalid records
 use a neutral timestamp and do not advance the event-time watermark.
 
@@ -57,6 +57,22 @@ should appear in `market.quarantine.raw` with `LATE_EVENT`, its exchange time,
 receive time, watermark, and original payload. A normal in-order event should
 appear in `market.events.valid` with distinct `exchange_event_time` and
 `received_at` fields.
+
+## Trade deduplication and windows (Day 28)
+
+Trade IDs are deduplicated per symbol with 24-hour keyed state. A repeated ID
+is routed to `market.quarantine.raw` with reason code `DUPLICATE_TRADE`; depth
+events pass through unchanged. Deduplicated trades feed 10-second tumbling
+event-time and processing-time windows. Both summaries are written to
+`market.trade.aggregate` with a `window_type`, event count, base quantity,
+quote volume, and buy/sell aggressor quantities. Decimal quantities and volume
+are accumulated with `BigDecimal` and serialized as decimal strings.
+
+Recreate the topics after updating Compose, then rebuild and submit the job.
+To verify, send the same trade ID twice and check that only one copy reaches
+`market.events.valid` while the repeat reaches quarantine. For window output,
+wait for the processing-time window to close; an event-time summary appears
+when its window end is passed by the watermark.
 
 The separate WordCount example can still be submitted with
 `docker compose run --rm flink-example-submit`.
