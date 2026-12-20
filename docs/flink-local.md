@@ -74,6 +74,20 @@ To verify, send the same trade ID twice and check that only one copy reaches
 wait for the processing-time window to close; an event-time summary appears
 when its window end is passed by the watermark.
 
+## Trade and trusted-book metrics (Day 29)
+
+Each 10-second trade window includes aggressor buy/sell quantities, `delta_quantity`
+(buy minus sell), and cumulative `cvd`. Quote notional is `quote_volume` and
+base quantity is `base_quantity`; all are decimal strings. Trade direction
+follows Binance `m`: `false` is buyer-aggressor and `true` is seller-aggressor.
+The `cvd` field is maintained independently for event-time and processing-time
+window streams.
+
+The job also consumes `market.book.state`. It publishes BBO, spread, mid-price,
+top-20 bid/ask depth, depth imbalance, and microprice to `market.metrics` only
+when the snapshot state is `synchronized`, the levels are valid, and the BBO is
+not crossed. Other book states are quarantined rather than used as metrics.
+
 The separate WordCount example can still be submitted with
 `docker compose run --rm flink-example-submit`.
 

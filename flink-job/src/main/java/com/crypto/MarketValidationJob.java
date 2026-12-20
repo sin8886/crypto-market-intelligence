@@ -11,6 +11,8 @@ import org.apache.flink.api.common.functions.AggregateFunction;
 import org.apache.flink.api.common.state.MapState;
 import org.apache.flink.api.common.state.MapStateDescriptor;
 import org.apache.flink.api.common.state.StateTtlConfig;
+import org.apache.flink.api.common.state.ValueState;
+import org.apache.flink.api.common.state.ValueStateDescriptor;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.api.common.eventtime.WatermarkStrategy;
 import org.apache.flink.api.common.serialization.SimpleStringSchema;
@@ -45,7 +47,7 @@ public final class MarketValidationJob {
 
         KafkaSource<String> source = KafkaSource.<String>builder()
                 .setBootstrapServers(brokers)
-                .setTopics("market.depth.raw", "market.trade.raw")
+                .setTopics("market.depth.raw", "market.trade.raw", "market.book.state")
                 .setGroupId(group)
                 .setStartingOffsets(OffsetsInitializer.earliest())
                 .setValueOnlyDeserializer(new SimpleStringSchema())
@@ -77,6 +79,10 @@ public final class MarketValidationJob {
                 .aggregate(new TradeAggregate(), new TradeWindowSummary("processing_time"))
                 .sinkTo(sink(brokers, "market.trade.aggregate"))
                 .name("processing-time-trade-aggregate-sink");
+        deduplicated.filter(MarketValidationJob::isBookState)
+                .map(MarketValidationJob::bookMetrics)
+                .sinkTo(sink(brokers, "market.metrics"))
+                .name("trusted-book-metrics-sink");
         env.execute("market-schema-validation");
     }
 
@@ -99,7 +105,12 @@ public final class MarketValidationJob {
 
     private static long eventTime(String raw, long kafkaTimestamp) {
         try {
-            long exchangeTime = JSON.readTree(raw).path("E").asLong(-1L);
+            JsonNode event = JSON.readTree(raw);
+            if (event.path("event_type").asText().equals("book.state")
+                    && event.path("state").asText().equals("synchronized")) {
+                return Instant.parse(event.path("generated_at").asText()).toEpochMilli();
+            }
+            long exchangeTime = event.path("E").asLong(-1L);
             if (exchangeTime > 0) return exchangeTime;
         } catch (Exception ignored) {
             // Invalid records are still passed to the validator and quarantined there.
@@ -110,7 +121,8 @@ public final class MarketValidationJob {
 
     private static String symbol(String raw) {
         try {
-            return JSON.readTree(raw).path("s").asText("unknown");
+            JsonNode event = JSON.readTree(raw);
+            return event.path("s").asText(event.path("symbol").asText("unknown"));
         } catch (Exception error) {
             return "unknown";
         }
@@ -123,6 +135,76 @@ public final class MarketValidationJob {
             return false;
         }
     }
+
+    private static boolean isBookState(String raw) {
+        try {
+            return JSON.readTree(raw).path("event_type").asText().equals("book.state");
+        } catch (Exception error) {
+            return false;
+        }
+    }
+
+    private static String bookMetrics(String raw) throws Exception {
+        JsonNode snapshot = JSON.readTree(raw);
+        var bids = levels(snapshot.path("bids"), true);
+        var asks = levels(snapshot.path("asks"), false);
+        var bestBid = bids.get(0);
+        var bestAsk = asks.get(0);
+        BigDecimal bidDepth = bids.stream().limit(20).map(Level::quantity)
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
+        BigDecimal askDepth = asks.stream().limit(20).map(Level::quantity)
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
+        BigDecimal depthTotal = bidDepth.add(askDepth);
+        BigDecimal imbalance = bidDepth.subtract(askDepth).divide(depthTotal, java.math.MathContext.DECIMAL128);
+        BigDecimal spread = bestAsk.price().subtract(bestBid.price());
+        BigDecimal midPrice = bestAsk.price().add(bestBid.price()).divide(BigDecimal.valueOf(2));
+        BigDecimal microprice = bestAsk.price().multiply(bestBid.quantity())
+                .add(bestBid.price().multiply(bestAsk.quantity()))
+                .divide(bestBid.quantity().add(bestAsk.quantity()), java.math.MathContext.DECIMAL128);
+
+        ObjectNode metrics = JSON.createObjectNode();
+        metrics.put("metric_type", "trusted_book_snapshot");
+        metrics.put("symbol", snapshot.path("symbol").asText());
+        metrics.put("book_version", snapshot.path("version").asLong());
+        metrics.put("update_id", snapshot.path("update_id").asLong());
+        metrics.put("generated_at", snapshot.path("generated_at").asText());
+        metrics.put("received_at", Instant.now().toString());
+        metrics.put("best_bid_price", bestBid.price().toPlainString());
+        metrics.put("best_bid_quantity", bestBid.quantity().toPlainString());
+        metrics.put("best_ask_price", bestAsk.price().toPlainString());
+        metrics.put("best_ask_quantity", bestAsk.quantity().toPlainString());
+        metrics.put("spread", spread.toPlainString());
+        metrics.put("mid_price", midPrice.toPlainString());
+        metrics.put("bid_depth", bidDepth.toPlainString());
+        metrics.put("ask_depth", askDepth.toPlainString());
+        metrics.put("depth_imbalance", imbalance.toPlainString());
+        metrics.put("microprice", microprice.toPlainString());
+        return JSON.writeValueAsString(metrics);
+    }
+
+    private static java.util.List<Level> levels(JsonNode rows, boolean bids) {
+        if (!rows.isArray() || rows.isEmpty()) {
+            throw new IllegalArgumentException("Trusted book snapshot requires nonempty levels");
+        }
+        java.util.List<Level> parsed = new java.util.ArrayList<>();
+        for (JsonNode row : rows) {
+            if (!row.isArray() || row.size() != 2 || !row.get(0).isTextual() || !row.get(1).isTextual()) {
+                throw new IllegalArgumentException("Invalid book level");
+            }
+            BigDecimal price = new BigDecimal(row.get(0).asText());
+            BigDecimal quantity = new BigDecimal(row.get(1).asText());
+            if (price.signum() <= 0 || quantity.signum() <= 0) {
+                throw new IllegalArgumentException("Invalid book price or quantity");
+            }
+            parsed.add(new Level(price, quantity));
+        }
+        parsed.sort(bids
+                ? java.util.Comparator.comparing(Level::price).reversed()
+                : java.util.Comparator.comparing(Level::price));
+        return parsed;
+    }
+
+    private record Level(BigDecimal price, BigDecimal quantity) {}
 
     private static final class ValidateEvent extends ProcessFunction<String, String> {
         @Override
@@ -177,7 +259,7 @@ public final class MarketValidationJob {
                 JsonNode event = JSON.readTree(raw);
                 if (event == null || !event.isObject()) return "INVALID_EVENT_SHAPE";
                 String type = event.path("e").asText();
-                String symbol = event.path("s").asText();
+                String symbol = event.path("s").asText(event.path("symbol").asText());
                 if (!symbol.equals("BTCUSDT") && !symbol.equals("ETHUSDT")) return "INVALID_SYMBOL";
                 if (type.equals("trade")) {
                     if (!event.path("t").canConvertToLong() || !event.path("E").canConvertToLong()
@@ -190,6 +272,24 @@ public final class MarketValidationJob {
                     if (!event.path("U").canConvertToLong() || !event.path("u").canConvertToLong()
                             || !event.path("E").canConvertToLong()) return "INVALID_DEPTH_IDS_OR_TIME";
                     if (!event.path("b").isArray() || !event.path("a").isArray()) return "INVALID_DEPTH_LEVELS";
+                    return null;
+                }
+                if (event.path("event_type").asText().equals("book.state")) {
+                    if (!symbol.equals("BTCUSDT") && !symbol.equals("ETHUSDT")) return "INVALID_SYMBOL";
+                    if (!event.path("state").asText().equals("synchronized")) return "UNTRUSTED_BOOK_STATE";
+                    if (!event.path("version").canConvertToLong()
+                            || !event.path("update_id").canConvertToLong()) return "INVALID_BOOK_VERSION";
+                    if (!event.path("generated_at").isTextual()) return "INVALID_BOOK_TIME";
+                    try {
+                        Instant.parse(event.path("generated_at").asText());
+                        var bids = levels(event.path("bids"), true);
+                        var asks = levels(event.path("asks"), false);
+                        if (bids.get(0).price().compareTo(asks.get(0).price()) >= 0) {
+                            return "CROSSED_BOOK_STATE";
+                        }
+                    } catch (Exception error) {
+                        return "INVALID_BOOK_LEVELS_OR_TIME";
+                    }
                     return null;
                 }
                 return "UNSUPPORTED_EVENT_TYPE";
@@ -325,6 +425,14 @@ public final class MarketValidationJob {
             result.put("quote_volume", aggregate.quoteVolume.toPlainString());
             result.put("buy_aggressor_quantity", aggregate.buyAggressorQuantity.toPlainString());
             result.put("sell_aggressor_quantity", aggregate.sellAggressorQuantity.toPlainString());
+            BigDecimal delta = aggregate.buyAggressorQuantity.subtract(aggregate.sellAggressorQuantity);
+            ValueStateDescriptor<String> descriptor = new ValueStateDescriptor<>(
+                    "cvd-" + windowType, String.class);
+            ValueState<String> cvdState = context.globalState().getState(descriptor);
+            BigDecimal cvd = new BigDecimal(cvdState.value() == null ? "0" : cvdState.value()).add(delta);
+            cvdState.update(cvd.toPlainString());
+            result.put("delta_quantity", delta.toPlainString());
+            result.put("cvd", cvd.toPlainString());
             out.collect(JSON.writeValueAsString(result));
         }
     }
