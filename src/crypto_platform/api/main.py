@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import os
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any, Literal
 
-from fastapi import FastAPI, Query, Request
+from fastapi import FastAPI, Query, Request, WebSocket
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -16,6 +17,11 @@ from crypto_platform.api.clickhouse import (
     ClickHouseQueryFailed,
     ClickHouseReadRepository,
     ClickHouseUnavailable,
+)
+from crypto_platform.api.websocket import (
+    KafkaWebSocketBridge,
+    SubscriptionHub,
+    serve_websocket,
 )
 
 
@@ -122,7 +128,23 @@ class QualityResponse(BaseModel):
     by_code: list[QualityItem]
 
 
-def create_app(repository: ClickHouseReadRepository | Any | None = None) -> FastAPI:
+def create_app(
+    repository: ClickHouseReadRepository | Any | None = None,
+    *,
+    websocket_hub: SubscriptionHub | None = None,
+    kafka_bridge: Any | None = None,
+) -> FastAPI:
+    hub = websocket_hub or SubscriptionHub()
+    bridge = kafka_bridge or KafkaWebSocketBridge(hub)
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        await bridge.start()
+        try:
+            yield
+        finally:
+            await bridge.stop()
+
     app = FastAPI(
         title="Crypto Market Intelligence API",
         version="1.0.0",
@@ -136,6 +158,7 @@ def create_app(repository: ClickHouseReadRepository | Any | None = None) -> Fast
             {"name": "metrics", "description": "Historical trade-window metrics."},
             {"name": "quality", "description": "Quality audit summaries."},
         ],
+        lifespan=lifespan,
     )
     app.state.repository = (
         repository
@@ -146,6 +169,7 @@ def create_app(repository: ClickHouseReadRepository | Any | None = None) -> Fast
             password=os.getenv("CLICKHOUSE_PASSWORD", "crypto-local"),
         )
     )
+    app.state.websocket_hub = hub
 
     @app.exception_handler(ApiError)
     async def api_error_handler(_: Request, error: ApiError) -> JSONResponse:
@@ -179,6 +203,10 @@ def create_app(repository: ClickHouseReadRepository | Any | None = None) -> Fast
     @app.get("/healthz", tags=["overview"], summary="Check API process health")
     def health() -> dict[str, str]:
         return {"status": "ok"}
+
+    @app.websocket("/ws/market")
+    async def market_websocket(websocket: WebSocket) -> None:
+        await serve_websocket(websocket, app.state.websocket_hub)
 
     @app.get(
         "/api/v1/overview",

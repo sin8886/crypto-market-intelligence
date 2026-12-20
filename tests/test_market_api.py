@@ -1,12 +1,14 @@
 import httpx
 from fastapi.testclient import TestClient
 
+from crypto_platform.api import websocket as websocket_api
 from crypto_platform.api.clickhouse import (
     ClickHouseQueryFailed,
     ClickHouseReadRepository,
     ClickHouseUnavailable,
 )
 from crypto_platform.api.main import create_app
+from crypto_platform.api.websocket import SubscriptionHub, _handle_client_message
 
 BOOK = {
     "symbol": "BTCUSDT",
@@ -89,8 +91,20 @@ class FakeRepository:
         }
 
 
+class NoopBridge:
+    async def start(self):
+        pass
+
+    async def stop(self):
+        pass
+
+
+def api_app(repository=None):
+    return create_app(repository or FakeRepository(), kafka_bridge=NoopBridge())
+
+
 def test_overview_reports_freshness_and_quality_counts():
-    client = TestClient(create_app(FakeRepository()))
+    client = TestClient(api_app())
 
     response = client.get("/api/v1/overview")
 
@@ -101,7 +115,7 @@ def test_overview_reports_freshness_and_quality_counts():
 
 def test_latest_book_normalizes_symbol_and_returns_exact_decimal_text():
     repository = FakeRepository()
-    client = TestClient(create_app(repository))
+    client = TestClient(api_app(repository))
 
     response = client.get("/api/v1/orderbook/btcusdt/latest")
 
@@ -112,7 +126,7 @@ def test_latest_book_normalizes_symbol_and_returns_exact_decimal_text():
 
 
 def test_missing_latest_book_uses_documented_404_error_code():
-    client = TestClient(create_app(FakeRepository()))
+    client = TestClient(api_app())
 
     response = client.get("/api/v1/orderbook/ETHUSDT/latest")
 
@@ -121,7 +135,7 @@ def test_missing_latest_book_uses_documented_404_error_code():
 
 
 def test_invalid_book_symbol_uses_documented_400_error_code():
-    client = TestClient(create_app(FakeRepository()))
+    client = TestClient(api_app())
 
     response = client.get("/api/v1/orderbook/BTC-USDT/latest")
 
@@ -131,7 +145,7 @@ def test_invalid_book_symbol_uses_documented_400_error_code():
 
 def test_trade_history_filters_and_paginates():
     repository = FakeRepository()
-    client = TestClient(create_app(repository))
+    client = TestClient(api_app(repository))
 
     response = client.get(
         "/api/v1/metrics/trades",
@@ -156,7 +170,7 @@ def test_trade_history_filters_and_paginates():
 
 
 def test_trade_history_rejects_invalid_range_with_stable_error_code():
-    client = TestClient(create_app(FakeRepository()))
+    client = TestClient(api_app())
 
     response = client.get(
         "/api/v1/metrics/trades",
@@ -171,7 +185,7 @@ def test_trade_history_rejects_invalid_range_with_stable_error_code():
 
 
 def test_trade_history_requires_timezone_offsets():
-    client = TestClient(create_app(FakeRepository()))
+    client = TestClient(api_app())
 
     response = client.get(
         "/api/v1/metrics/trades",
@@ -187,7 +201,7 @@ def test_trade_history_requires_timezone_offsets():
 
 def test_validation_and_clickhouse_failures_have_stable_error_shapes():
     repository = FakeRepository()
-    client = TestClient(create_app(repository))
+    client = TestClient(api_app(repository))
     invalid_limit = client.get(
         "/api/v1/metrics/trades",
         params={
@@ -206,7 +220,7 @@ def test_validation_and_clickhouse_failures_have_stable_error_shapes():
 
 
 def test_quality_endpoint_and_openapi_are_published():
-    client = TestClient(create_app(FakeRepository()))
+    client = TestClient(api_app())
 
     quality = client.get("/api/v1/quality")
     openapi = client.get("/openapi.json").json()
@@ -246,9 +260,71 @@ def test_clickhouse_filters_are_bound_as_query_parameters():
 def test_clickhouse_query_failure_uses_documented_502_code():
     repository = FakeRepository()
     repository.fail_query = True
-    client = TestClient(create_app(repository))
+    client = TestClient(api_app(repository))
 
     response = client.get("/api/v1/quality")
 
     assert response.status_code == 502
     assert response.json()["code"] == "CLICKHOUSE_QUERY_FAILED"
+
+
+def test_market_websocket_supports_subscribe_and_unsubscribe():
+    client = TestClient(api_app())
+
+    with client.websocket_connect("/ws/market") as websocket:
+        assert websocket.receive_json()["type"] == "connected"
+        websocket.send_json({"action": "subscribe", "channel": "trades", "symbol": "btcusdt"})
+        assert websocket.receive_json() == {
+            "type": "subscription",
+            "action": "subscribe",
+            "channel": "trades",
+            "symbol": "BTCUSDT",
+        }
+        websocket.send_json({"action": "unsubscribe", "channel": "trades", "symbol": "BTCUSDT"})
+        assert websocket.receive_json()["action"] == "unsubscribe"
+        websocket.send_json({"action": "subscribe", "channel": "unknown", "symbol": "BTCUSDT"})
+        error = websocket.receive_json()
+        assert error["type"] == "error"
+        assert error["code"] == "INVALID_SUBSCRIPTION"
+
+
+def test_websocket_hub_isolates_a_slow_client():
+    hub = SubscriptionHub(queue_size=1)
+    slow = hub.connect(None)
+    healthy = hub.connect(None)
+    hub.subscribe(slow, "trades", "BTCUSDT")
+    hub.subscribe(healthy, "trades", "BTCUSDT")
+
+    hub.publish("trades", {"symbol": "BTCUSDT", "trade_count": 1})
+    healthy.queue.get_nowait()
+    hub.publish("trades", {"symbol": "BTCUSDT", "trade_count": 2})
+
+    assert slow.slow is True
+    assert healthy.slow is False
+    assert healthy.queue.qsize() == 1
+
+
+def test_websocket_heartbeat_requires_matching_pong():
+    hub = SubscriptionHub()
+    client = hub.connect(None)
+
+    unexpected = _handle_client_message({"action": "pong", "id": "wrong"}, client, hub, "right")
+    acknowledged = _handle_client_message(
+        {"action": "pong", "id": "right"}, client, hub, "right"
+    )
+
+    assert unexpected["code"] == "UNEXPECTED_PONG"
+    assert acknowledged == {"type": "heartbeat_ack", "id": "right"}
+
+
+def test_market_websocket_sends_heartbeat_and_accepts_pong(monkeypatch):
+    monkeypatch.setattr(websocket_api, "HEARTBEAT_INTERVAL", 0.01)
+    client = TestClient(api_app())
+
+    with client.websocket_connect("/ws/market") as websocket:
+        assert websocket.receive_json()["type"] == "connected"
+        heartbeat = websocket.receive_json()
+        assert heartbeat["type"] == "heartbeat"
+        websocket.send_json({"action": "pong", "id": heartbeat["id"]})
+        acknowledgement = websocket.receive_json()
+        assert acknowledgement == {"type": "heartbeat_ack", "id": heartbeat["id"]}

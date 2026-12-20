@@ -65,3 +65,17 @@ generic so credentials and SQL internals are not returned to API clients.
 PYTHONPATH=src pytest tests/test_market_api.py
 ruff check src/crypto_platform/api tests/test_market_api.py
 ```
+
+## WebSocket market stream
+
+Connect to `ws://localhost:8000/ws/market`. The server sends a `connected` event, then accepts one subscription per JSON message:
+
+```json
+{"action":"subscribe","channel":"trades","symbol":"BTCUSDT"}
+```
+
+Supported channels are `trades` (from `market.trade.aggregate`) and `book` (trusted snapshots from `market.metrics`). Use `action: "unsubscribe"` with the same channel and symbol to stop that subscription. Data messages have `type`, `symbol`, and `data` fields. Invalid subscription requests return an `error` message with code `INVALID_SUBSCRIPTION`.
+
+The server sends a `heartbeat` message every 20 seconds. Reply with `{"action":"pong","id":"<heartbeat id>"}`; connections that do not reply within 10 seconds are closed. Each client has its own bounded outbound queue. If a client cannot keep up, only that connection is closed with WebSocket code 1013.
+
+The bridge reads `market.trade.aggregate` and `market.metrics` from Kafka. Set `KAFKA_BOOTSTRAP_SERVERS` to override the default `localhost:9092`.
