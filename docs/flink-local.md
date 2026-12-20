@@ -88,6 +88,41 @@ top-20 bid/ask depth, depth imbalance, and microprice to `market.metrics` only
 when the snapshot state is `synchronized`, the levels are valid, and the BBO is
 not crossed. Other book states are quarantined rather than used as metrics.
 
+## Checkpoint recovery and runtime monitoring (Day 30)
+
+The job checkpoints every 10 seconds in exactly-once mode, with a 60-second
+timeout, a 5-second minimum pause, and up to three tolerated checkpoint
+failures. Successful checkpoints are externalized and retained when a job is
+cancelled. Flink retries failed tasks up to 20 times with a 5-second delay so
+the local TaskManager can re-register after a container restart.
+The checkpoint volume stores Kafka source offsets, 24-hour trade-dedup state,
+window accumulators, and the event-time/processing-time CVD state.
+
+All Kafka sinks use exactly-once transactions with distinct transactional ID
+prefixes. Their 10-minute producer transaction timeout is below Kafka's
+default 15-minute broker maximum and leaves ample time for the 10-second
+checkpoint interval. Read output topics with Kafka consumers using
+`--isolation-level read_committed` so uncommitted or aborted records are hidden.
+The guarantee is source offsets and Flink state restored from the same
+completed checkpoint plus transactional Kafka sinks. This local Compose setup
+does not provide JobManager high availability; the recovery exercise below
+restarts a TaskManager while the JobManager stays up.
+
+For a recovery check, submit a unique valid trade and wait at least 15 seconds
+for a completed checkpoint. Restart the TaskManager, confirm the job returns
+to `RUNNING`, then send the same trade ID with a fresh event time. It should be
+quarantined as `DUPLICATE_TRADE`, showing that keyed state was restored. Check
+completed/failed checkpoints and backpressure in the Flink job dashboard.
+Custom counters `late_events`, `invalid_events`, and `duplicate_trades` are
+available in task metrics.
+
+```bash
+docker compose exec flink-jobmanager /opt/flink/bin/flink list -m localhost:8081
+docker compose restart flink-taskmanager
+docker compose exec flink-jobmanager /opt/flink/bin/flink list -m localhost:8081
+docker compose exec flink-jobmanager find /opt/flink/checkpoints -maxdepth 4 -type f
+```
+
 The separate WordCount example can still be submitted with
 `docker compose run --rm flink-example-submit`.
 

@@ -7,15 +7,19 @@ import java.io.Serializable;
 import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Properties;
 import org.apache.flink.api.common.functions.AggregateFunction;
+import org.apache.flink.api.common.restartstrategy.RestartStrategies;
 import org.apache.flink.api.common.state.MapState;
 import org.apache.flink.api.common.state.MapStateDescriptor;
 import org.apache.flink.api.common.state.StateTtlConfig;
 import org.apache.flink.api.common.state.ValueState;
 import org.apache.flink.api.common.state.ValueStateDescriptor;
 import org.apache.flink.configuration.Configuration;
+import org.apache.flink.metrics.Counter;
 import org.apache.flink.api.common.eventtime.WatermarkStrategy;
 import org.apache.flink.api.common.serialization.SimpleStringSchema;
+import org.apache.flink.streaming.api.CheckpointingMode;
 import org.apache.flink.connector.kafka.sink.KafkaRecordSerializationSchema;
 import org.apache.flink.connector.kafka.sink.KafkaSink;
 import org.apache.flink.connector.kafka.source.KafkaSource;
@@ -23,6 +27,7 @@ import org.apache.flink.connector.kafka.source.enumerator.initializer.OffsetsIni
 import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.datastream.SingleOutputStreamOperator;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
+import org.apache.flink.streaming.api.environment.CheckpointConfig;
 import org.apache.flink.streaming.api.functions.KeyedProcessFunction;
 import org.apache.flink.streaming.api.functions.ProcessFunction;
 import org.apache.flink.streaming.api.functions.windowing.ProcessWindowFunction;
@@ -44,6 +49,15 @@ public final class MarketValidationJob {
         String group = arg(args, "--group", "flink-market-validation-v1");
         StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
         env.enableCheckpointing(10_000L);
+        CheckpointConfig checkpoints = env.getCheckpointConfig();
+        checkpoints.setCheckpointingMode(CheckpointingMode.EXACTLY_ONCE);
+        checkpoints.setCheckpointTimeout(60_000L);
+        checkpoints.setMinPauseBetweenCheckpoints(5_000L);
+        checkpoints.setTolerableCheckpointFailureNumber(3);
+        checkpoints.enableExternalizedCheckpoints(
+                CheckpointConfig.ExternalizedCheckpointCleanup.RETAIN_ON_CANCELLATION);
+        env.setRestartStrategy(RestartStrategies.fixedDelayRestart(
+                20, org.apache.flink.api.common.time.Time.seconds(5)));
 
         KafkaSource<String> source = KafkaSource.<String>builder()
                 .setBootstrapServers(brokers)
@@ -65,30 +79,39 @@ public final class MarketValidationJob {
                 .process(new DeduplicateTrades());
         DataStream<String> quarantine = valid.getSideOutput(BAD)
                 .union(deduplicated.getSideOutput(DUPLICATE));
-        deduplicated.sinkTo(sink(brokers, "market.events.valid")).name("valid-events-kafka-sink");
-        quarantine.sinkTo(sink(brokers, "market.quarantine.raw")).name("quarantine-kafka-sink");
+        deduplicated.sinkTo(sink(brokers, "market.events.valid", "valid-events"))
+                .name("valid-events-kafka-sink");
+        quarantine.sinkTo(sink(brokers, "market.quarantine.raw", "quarantine"))
+                .name("quarantine-kafka-sink");
 
         DataStream<String> trades = deduplicated.filter(MarketValidationJob::isTrade);
         trades.keyBy(MarketValidationJob::symbol)
                 .window(TumblingEventTimeWindows.of(Time.seconds(WINDOW_SECONDS)))
                 .aggregate(new TradeAggregate(), new TradeWindowSummary("event_time"))
-                .sinkTo(sink(brokers, "market.trade.aggregate"))
+                .sinkTo(sink(brokers, "market.trade.aggregate", "event-trades"))
                 .name("event-time-trade-aggregate-sink");
         trades.keyBy(MarketValidationJob::symbol)
                 .window(TumblingProcessingTimeWindows.of(Time.seconds(WINDOW_SECONDS)))
                 .aggregate(new TradeAggregate(), new TradeWindowSummary("processing_time"))
-                .sinkTo(sink(brokers, "market.trade.aggregate"))
+                .sinkTo(sink(brokers, "market.trade.aggregate", "processing-trades"))
                 .name("processing-time-trade-aggregate-sink");
         deduplicated.filter(MarketValidationJob::isBookState)
                 .map(MarketValidationJob::bookMetrics)
-                .sinkTo(sink(brokers, "market.metrics"))
+                .sinkTo(sink(brokers, "market.metrics", "book-metrics"))
                 .name("trusted-book-metrics-sink");
         env.execute("market-schema-validation");
     }
 
-    private static KafkaSink<String> sink(String brokers, String topic) {
+    private static KafkaSink<String> sink(String brokers, String topic, String sinkName) {
+        Properties producerConfig = new Properties();
+        // Kafka's default transaction.max.timeout.ms is 15 minutes. Keep the
+        // producer timeout below that broker limit while covering checkpoints.
+        producerConfig.setProperty("transaction.timeout.ms", "600000");
         return KafkaSink.<String>builder()
                 .setBootstrapServers(brokers)
+                .setDeliveryGuarantee(org.apache.flink.connector.base.DeliveryGuarantee.EXACTLY_ONCE)
+                .setTransactionalIdPrefix("market-validation-v1-" + sinkName + "-")
+                .setKafkaProducerConfig(producerConfig)
                 .setRecordSerializer(KafkaRecordSerializationSchema.<String>builder()
                         .setTopic(topic)
                         .setValueSerializationSchema(new SimpleStringSchema())
@@ -207,6 +230,15 @@ public final class MarketValidationJob {
     private record Level(BigDecimal price, BigDecimal quantity) {}
 
     private static final class ValidateEvent extends ProcessFunction<String, String> {
+        private transient Counter lateEvents;
+        private transient Counter invalidEvents;
+
+        @Override
+        public void open(Configuration parameters) {
+            lateEvents = getRuntimeContext().getMetricGroup().counter("late_events");
+            invalidEvents = getRuntimeContext().getMetricGroup().counter("invalid_events");
+        }
+
         @Override
         public void processElement(String raw, Context context, Collector<String> out) {
             String reason = validate(raw);
@@ -214,11 +246,14 @@ public final class MarketValidationJob {
             long timestamp = context.timestamp() == null ? -1L : context.timestamp();
             long watermark = context.timerService().currentWatermark();
             if (reason != null) {
+                if (reason.equals("LATE_EVENT")) lateEvents.inc();
+                else invalidEvents.inc();
                 quarantine(context, raw, reason, timestamp, receivedAt, watermark);
                 return;
             }
             try {
                 if (timestamp <= watermark) {
+                    lateEvents.inc();
                     quarantine(context, raw, "LATE_EVENT", timestamp, receivedAt, watermark);
                     return;
                 }
@@ -310,9 +345,11 @@ public final class MarketValidationJob {
 
     private static final class DeduplicateTrades extends KeyedProcessFunction<String, String, String> {
         private transient MapState<Long, Boolean> seenTradeIds;
+        private transient Counter duplicates;
 
         @Override
         public void open(Configuration parameters) {
+            duplicates = getRuntimeContext().getMetricGroup().counter("duplicate_trades");
             StateTtlConfig ttl = StateTtlConfig.newBuilder(org.apache.flink.api.common.time.Time.hours(24))
                     .setUpdateType(StateTtlConfig.UpdateType.OnCreateAndWrite)
                     .setStateVisibility(StateTtlConfig.StateVisibility.NeverReturnExpired)
@@ -332,6 +369,7 @@ public final class MarketValidationJob {
             }
             long tradeId = event.path("t").asLong();
             if (seenTradeIds.contains(tradeId)) {
+                duplicates.inc();
                 ObjectNode duplicate = JSON.createObjectNode();
                 duplicate.put("reason_code", "DUPLICATE_TRADE");
                 duplicate.put("error", "DUPLICATE_TRADE");
