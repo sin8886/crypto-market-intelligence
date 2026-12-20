@@ -2,7 +2,8 @@ package com.crypto;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import java.nio.charset.StandardCharsets;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.time.Duration;
 import java.time.Instant;
 import org.apache.flink.api.common.eventtime.WatermarkStrategy;
 import org.apache.flink.api.common.serialization.SimpleStringSchema;
@@ -36,7 +37,11 @@ public final class MarketValidationJob {
                 .build();
 
         SingleOutputStreamOperator<String> valid = env.fromSource(
-                        source, WatermarkStrategy.noWatermarks(), "market-kafka-source")
+                        source,
+                        WatermarkStrategy.<String>forBoundedOutOfOrderness(Duration.ofSeconds(5))
+                                .withTimestampAssigner(MarketValidationJob::eventTime)
+                                .withIdleness(Duration.ofSeconds(1)),
+                        "market-kafka-source")
                 .process(new ValidateEvent());
         DataStream<String> quarantine = valid.getSideOutput(BAD);
         valid.sinkTo(sink(brokers, "market.events.valid")).name("valid-events-kafka-sink");
@@ -61,19 +66,58 @@ public final class MarketValidationJob {
         return fallback;
     }
 
+    private static long eventTime(String raw, long kafkaTimestamp) {
+        try {
+            long exchangeTime = JSON.readTree(raw).path("E").asLong(-1L);
+            if (exchangeTime > 0) return exchangeTime;
+        } catch (Exception ignored) {
+            // Invalid records are still passed to the validator and quarantined there.
+        }
+        // Invalid records must not advance the event-time watermark.
+        return 0L;
+    }
+
     private static final class ValidateEvent extends ProcessFunction<String, String> {
         @Override
         public void processElement(String raw, Context context, Collector<String> out) {
             String reason = validate(raw);
-            if (reason == null) {
-                out.collect(raw);
+            long receivedAt = System.currentTimeMillis();
+            long timestamp = context.timestamp() == null ? -1L : context.timestamp();
+            long watermark = context.timerService().currentWatermark();
+            if (reason != null) {
+                quarantine(context, raw, reason, timestamp, receivedAt, watermark);
                 return;
             }
             try {
-                var bad = JSON.createObjectNode();
+                if (timestamp <= watermark) {
+                    quarantine(context, raw, "LATE_EVENT", timestamp, receivedAt, watermark);
+                    return;
+                }
+                ObjectNode event = (ObjectNode) JSON.readTree(raw);
+                event.put("exchange_event_time", Instant.ofEpochMilli(timestamp).toString());
+                event.put("received_at", Instant.ofEpochMilli(receivedAt).toString());
+                out.collect(JSON.writeValueAsString(event));
+            } catch (Exception serializationError) {
+                quarantine(context, raw, "SERIALIZATION_ERROR", timestamp, receivedAt, watermark);
+            }
+        }
+
+        private void quarantine(
+                Context context,
+                String raw,
+                String reason,
+                long timestamp,
+                long receivedAt,
+                long watermark) {
+            try {
+                ObjectNode bad = JSON.createObjectNode();
                 bad.put("reason_code", reason);
                 bad.put("error", reason);
-                bad.put("received_at", Instant.now().toString());
+                if (timestamp > 0) {
+                    bad.put("exchange_event_time", Instant.ofEpochMilli(timestamp).toString());
+                }
+                bad.put("received_at", Instant.ofEpochMilli(receivedAt).toString());
+                if (watermark > Long.MIN_VALUE) bad.put("watermark_ms", watermark);
                 bad.put("raw_payload", raw);
                 context.output(BAD, JSON.writeValueAsString(bad));
             } catch (Exception serializationError) {

@@ -38,6 +38,26 @@ The job reads `market.depth.raw` and `market.trade.raw`, sends valid events to
 docker compose run --rm kafka-topics
 ```
 
+## Event time and late records (Day 27)
+
+The job uses Binance's `E` field as event time and emits watermarks with five
+seconds of bounded out-of-order tolerance. Kafka partitions with no records for
+one second are marked idle so they do not hold back the shared watermark. Valid
+records keep the source fields and add `exchange_event_time` (UTC ISO-8601) and
+`received_at` (UTC ISO-8601, when Flink processes the record). A valid record
+whose event time is at or
+behind the current watermark is sent to `market.quarantine.raw` with reason
+code `LATE_EVENT`; late records are not silently discarded. Invalid records
+use a neutral timestamp and do not advance the event-time watermark.
+
+To verify, submit two valid trades to `market.trade.raw` in this order: a
+trade whose `E` is several seconds ahead of current time, followed by one with
+an `E` several seconds behind it. The first advances the watermark; the second
+should appear in `market.quarantine.raw` with `LATE_EVENT`, its exchange time,
+receive time, watermark, and original payload. A normal in-order event should
+appear in `market.events.valid` with distinct `exchange_event_time` and
+`received_at` fields.
+
 The separate WordCount example can still be submitted with
 `docker compose run --rm flink-example-submit`.
 
