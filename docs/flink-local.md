@@ -38,25 +38,27 @@ The job reads `market.depth.raw` and `market.trade.raw`, sends valid events to
 docker compose run --rm kafka-topics
 ```
 
-## Event time and late records (Day 27)
+## Event time and late records (Day 27, Day 35 correction horizon)
 
 The job uses Binance's `E` field as event time and emits watermarks with five
 seconds of bounded out-of-order tolerance. Kafka partitions with no records for
 one second are marked idle so they do not hold back the shared watermark. Valid
 records keep the source fields and add `exchange_event_time` (UTC ISO-8601) and
-`received_at` (UTC ISO-8601, when Flink processes the record). A valid record
-whose event time is at or behind the current watermark is sent to
-`market.quarantine.raw` with reason
-code `LATE_EVENT`; late records are not silently discarded. Invalid records
-use a neutral timestamp and do not advance the event-time watermark.
+`received_at` (UTC ISO-8601, when Flink processes the record). A trade behind
+the watermark is accepted while its 10-second event-time window is inside the
+60-second allowed-lateness period. Each late firing emits the corrected full
+window with an increasing `window_revision`. After window cleanup the trade is
+sent to `market.quarantine.raw` with `reason_code=LATE_EVENT` and
+`error=OUTSIDE_CORRECTION_HORIZON`. Non-trade late events remain quarantined.
+Invalid records use a neutral timestamp and do not advance the watermark.
 
-To verify, submit two valid trades to `market.trade.raw` in this order: a
-trade whose `E` is several seconds ahead of current time, followed by one with
-an `E` several seconds behind it. The first advances the watermark; the second
-should appear in `market.quarantine.raw` with `LATE_EVENT`, its exchange time,
-receive time, watermark, and original payload. A normal in-order event should
-appear in `market.events.valid` with distinct `exchange_event_time` and
-`received_at` fields.
+To verify correction behavior, send an in-order trade to an event-time window,
+advance the watermark, then send another trade for that same 10-second window
+within 60 seconds of cleanup. Check that `market.trade.aggregate` contains a
+higher revision and corrected quantities for that window. A trade sent after
+cleanup should appear in quarantine with `OUTSIDE_CORRECTION_HORIZON`. A normal
+in-order event appears in `market.events.valid` with distinct
+`exchange_event_time` and `received_at` fields.
 
 ## Trade deduplication and windows (Day 28)
 

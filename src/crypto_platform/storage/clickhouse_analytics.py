@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable
+import time
+from collections.abc import Callable, Iterable
+from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation, localcontext
 from typing import Any
 
@@ -23,13 +25,23 @@ class ClickHouseAnalyticsWriter:
         password: str = "crypto-local",
         timeout: float = 10.0,
         transport: httpx.BaseTransport | None = None,
+        max_attempts: int = 3,
+        retry_base_delay: float = 0.25,
+        retry_sleep: Callable[[float], None] = time.sleep,
     ) -> None:
+        if max_attempts <= 0:
+            raise ValueError("max_attempts must be positive")
+        if retry_base_delay < 0:
+            raise ValueError("retry_base_delay must be nonnegative")
         self._client = httpx.Client(
             base_url=endpoint.rstrip("/"),
             auth=(username, password),
             timeout=timeout,
             transport=transport,
         )
+        self._max_attempts = max_attempts
+        self._retry_base_delay = retry_base_delay
+        self._retry_sleep = retry_sleep
 
     def close(self) -> None:
         self._client.close()
@@ -63,6 +75,55 @@ class ClickHouseAnalyticsWriter:
         self, event: dict[str, Any], source: KafkaSourcePosition
     ) -> int:
         return self.insert_book_metrics([(event, source)])
+
+    def record_quality_issue(
+        self,
+        source: KafkaSourcePosition,
+        *,
+        issue_code: str,
+        detail: str,
+        raw_payload: str,
+        symbol: str = "",
+    ) -> None:
+        """Persist a malformed or rejected source record for later audit."""
+        row = {
+            **_source(source),
+            "symbol": symbol,
+            "issue_code": issue_code,
+            "detail": detail[:2000],
+            "raw_payload": raw_payload,
+            "audited_at": _now_text(),
+        }
+        self._insert("market_ops", "quality_audit", [row])
+
+    def record_backfill_run(
+        self,
+        *,
+        run_id: str,
+        source_path: str,
+        status: str,
+        started_at: str,
+        records_read: int,
+        records_written: int,
+        records_rejected: int,
+        error: str = "",
+    ) -> None:
+        if status not in {"RUNNING", "COMPLETED", "FAILED"}:
+            raise ValueError("invalid backfill status")
+        updated_at = _now_text()
+        row = {
+            "run_id": run_id,
+            "source_path": source_path,
+            "status": status,
+            "started_at": started_at,
+            "finished_at": updated_at if status != "RUNNING" else None,
+            "updated_at": updated_at,
+            "records_read": records_read,
+            "records_written": records_written,
+            "records_rejected": records_rejected,
+            "error": error[:2000],
+        }
+        self._insert("market_ops", "backfill_runs", [row])
 
     def reconcile_trade_windows(self) -> dict[str, Any]:
         """Compare deduplicated DWS and ADS counts and aggregate totals."""
@@ -100,8 +161,7 @@ FORMAT JSONEachRow
 
     def _insert(self, database: str, table: str, rows: list[dict[str, Any]]) -> None:
         body = "".join(json.dumps(row, separators=(",", ":")) + "\n" for row in rows)
-        response = self._client.post(
-            "/",
+        self._post_with_retry(
             params={
                 "query": f"INSERT INTO {database}.{table} FORMAT JSONEachRow",
                 "input_format_json_read_numbers_as_strings": "1",
@@ -110,7 +170,21 @@ FORMAT JSONEachRow
             content=body.encode("utf-8"),
             headers={"Content-Type": "application/x-ndjson"},
         )
-        response.raise_for_status()
+
+    def _post_with_retry(self, **kwargs: Any) -> httpx.Response:
+        for attempt in range(self._max_attempts):
+            try:
+                response = self._client.post("/", **kwargs)
+            except (httpx.TimeoutException, httpx.NetworkError):
+                if attempt + 1 == self._max_attempts:
+                    raise
+            else:
+                retryable = response.status_code in {408, 425, 429} or response.status_code >= 500
+                if not retryable or attempt + 1 == self._max_attempts:
+                    response.raise_for_status()
+                    return response
+            self._retry_sleep(self._retry_base_delay * (2**attempt))
+        raise RuntimeError("ClickHouse retry loop exited unexpectedly")
 
 
 def _trade_row(event: dict[str, Any], source: KafkaSourcePosition) -> dict[str, Any]:
@@ -133,6 +207,7 @@ def _trade_row(event: dict[str, Any], source: KafkaSourcePosition) -> dict[str, 
         "window_type": event["window_type"],
         "window_start": _timestamp(event, "window_start"),
         "window_end": _timestamp(event, "window_end"),
+        "window_revision": _nonnegative_int(event, "window_revision", default=1),
         "trade_count": _nonnegative_int(event, "trade_count"),
         "base_quantity": _decimal(event, "base_quantity"),
         "quote_volume": _decimal(event, "quote_volume"),
@@ -198,11 +273,17 @@ def _timestamp(event: dict[str, Any], field: str, *, default: bool = False) -> s
     return parsed.astimezone(UTC).isoformat(timespec="milliseconds")
 
 
-def _nonnegative_int(event: dict[str, Any], field: str) -> int:
-    value = event.get(field)
+def _nonnegative_int(
+    event: dict[str, Any], field: str, *, default: int | None = None
+) -> int:
+    value = event.get(field, default)
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ValueError(f"{field} must be a nonnegative integer")
     return value
+
+
+def _now_text() -> str:
+    return datetime.now(UTC).isoformat(timespec="milliseconds")
 
 
 def _decimal(event: dict[str, Any], field: str, *, signed: bool = False) -> str:

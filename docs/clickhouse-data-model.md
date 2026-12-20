@@ -225,6 +225,60 @@ The result has `matches: true` when DWS and ADS deduplicated row counts,
 aggregate trade counts, base quantities, and quote volume agree. The smoke
 script writes a small unique `DAY33TEST` row and leaves it for inspection.
 
+## Reliability, audit, and backfill (Day 35)
+
+The analytics writer retries ClickHouse network/timeouts and HTTP 408, 425,
+429, and 5xx responses up to three attempts with exponential backoff. Other
+HTTP errors fail immediately. The streaming consumer commits offsets only
+after both DWS and ADS writes succeed. Invalid JSON and invalid analytics rows
+are first written to `market_ops.quality_audit`; their offsets are committed
+only after that audit succeeds. A ClickHouse outage leaves the offset pending
+for Kafka redelivery. Because DWS and ADS writes are separate, an outage after
+the DWS insert can replay that same logical row; query with `FINAL` to collapse
+retries.
+
+Event-time trade windows allow 60 seconds of late correction. A correction
+emits a full replacement aggregate with an increasing `window_revision` and
+is recorded in quality audit. `ReplacingMergeTree(ingested_at)` keeps the
+latest ingested correction for the same symbol/window key; use `FINAL` for
+immediate results. Processing-time windows are not revised by event-time
+late arrivals.
+
+Apply the Day 35 additive schema to an existing ClickHouse volume:
+
+```bash
+docker compose exec -T clickhouse clickhouse-client \
+  --user "${CLICKHOUSE_USER:-crypto}" \
+  --password "${CLICKHOUSE_PASSWORD:-crypto-local}" \
+  --multiquery < clickhouse/init/005_reliability_audit.sql
+```
+
+The JSONL backfill input is one object per line with the original Kafka topic,
+partition, offset, and decoded value. `value` may be a JSON object or a JSON
+string. Keep each partition's records in increasing offset order so corrections
+are replayed after the earlier window value. The backfill writes the existing
+DWS/ADS tables using those source coordinates, audits rejected rows, and
+records `RUNNING`, `COMPLETED`, or `FAILED` in `market_ops.backfill_runs`.
+Replaying the same file is safe for the logical DWS/ADS keys; inspect with
+`FINAL`.
+
+```bash
+PYTHONPATH=src python scripts/ingest/clickhouse_analytics_backfill.py archive.jsonl
+```
+
+Review data quality and backfill runs:
+
+```bash
+docker compose exec clickhouse clickhouse-client \
+  --user "${CLICKHOUSE_USER:-crypto}" \
+  --password "${CLICKHOUSE_PASSWORD:-crypto-local}" \
+  --query "SELECT issue_code, count() FROM market_ops.quality_audit FINAL GROUP BY issue_code ORDER BY issue_code"
+docker compose exec clickhouse clickhouse-client \
+  --user "${CLICKHOUSE_USER:-crypto}" \
+  --password "${CLICKHOUSE_PASSWORD:-crypto-local}" \
+  --query "SELECT run_id, status, records_read, records_written, records_rejected, error FROM market_ops.backfill_runs FINAL ORDER BY started_at DESC LIMIT 10"
+```
+
 ## Query layout optimization and benchmark (Day 34)
 
 The original `ORDER BY (symbol, window_type, window_start)` remains the primary

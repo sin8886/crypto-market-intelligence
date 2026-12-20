@@ -42,7 +42,9 @@ public final class MarketValidationJob {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final OutputTag<String> BAD = new OutputTag<>("quarantine") {};
     private static final OutputTag<String> DUPLICATE = new OutputTag<>("duplicate-trades") {};
+    private static final OutputTag<String> TOO_LATE = new OutputTag<>("outside-correction-horizon") {};
     private static final long WINDOW_SECONDS = 10L;
+    private static final long LATE_CORRECTION_SECONDS = 60L;
 
     public static void main(String[] args) throws Exception {
         String brokers = arg(args, "--brokers", "kafka:29092");
@@ -81,15 +83,21 @@ public final class MarketValidationJob {
                 .union(deduplicated.getSideOutput(DUPLICATE));
         deduplicated.sinkTo(sink(brokers, "market.events.valid", "valid-events"))
                 .name("valid-events-kafka-sink");
-        quarantine.sinkTo(sink(brokers, "market.quarantine.raw", "quarantine"))
-                .name("quarantine-kafka-sink");
 
         DataStream<String> trades = deduplicated.filter(MarketValidationJob::isTrade);
-        trades.keyBy(MarketValidationJob::symbol)
+        SingleOutputStreamOperator<String> eventAggregates = trades.keyBy(MarketValidationJob::symbol)
                 .window(TumblingEventTimeWindows.of(Time.seconds(WINDOW_SECONDS)))
+                .allowedLateness(Time.seconds(LATE_CORRECTION_SECONDS))
+                .sideOutputLateData(TOO_LATE)
                 .aggregate(new TradeAggregate(), new TradeWindowSummary("event_time"))
-                .sinkTo(sink(brokers, "market.trade.aggregate", "event-trades"))
+                .name("event-time-trade-aggregate");
+        eventAggregates.sinkTo(sink(brokers, "market.trade.aggregate", "event-trades"))
                 .name("event-time-trade-aggregate-sink");
+        DataStream<String> outsideCorrectionHorizon = eventAggregates.getSideOutput(TOO_LATE)
+                .map(MarketValidationJob::lateWindowQuarantine);
+        quarantine.union(outsideCorrectionHorizon)
+                .sinkTo(sink(brokers, "market.quarantine.raw", "quarantine"))
+                .name("quarantine-kafka-sink");
         trades.keyBy(MarketValidationJob::symbol)
                 .window(TumblingProcessingTimeWindows.of(Time.seconds(WINDOW_SECONDS)))
                 .aggregate(new TradeAggregate(), new TradeWindowSummary("processing_time"))
@@ -156,6 +164,24 @@ public final class MarketValidationJob {
             return JSON.readTree(raw).path("e").asText().equals("trade");
         } catch (Exception error) {
             return false;
+        }
+    }
+
+    private static String lateWindowQuarantine(String raw) {
+        try {
+            JsonNode event = JSON.readTree(raw);
+            ObjectNode bad = JSON.createObjectNode();
+            bad.put("reason_code", "LATE_EVENT");
+            bad.put("error", "OUTSIDE_CORRECTION_HORIZON");
+            bad.put("symbol", event.path("s").asText(""));
+            bad.put("trade_id", event.path("t").asLong());
+            bad.put("exchange_event_time", Instant.ofEpochMilli(event.path("E").asLong()).toString());
+            bad.put("received_at", Instant.now().toString());
+            bad.put("correction_horizon_seconds", LATE_CORRECTION_SECONDS);
+            bad.put("raw_payload", raw);
+            return JSON.writeValueAsString(bad);
+        } catch (Exception error) {
+            return "{\"reason_code\":\"LATE_EVENT\",\"error\":\"INVALID_LATE_RECORD\"}";
         }
     }
 
@@ -252,18 +278,28 @@ public final class MarketValidationJob {
                 return;
             }
             try {
-                if (timestamp <= watermark) {
+                JsonNode parsed = JSON.readTree(raw);
+                boolean trade = parsed.path("e").asText().equals("trade");
+                if (timestamp <= watermark && (!trade || outsideCorrectionHorizon(timestamp, watermark))) {
                     lateEvents.inc();
                     quarantine(context, raw, "LATE_EVENT", timestamp, receivedAt, watermark);
                     return;
                 }
-                ObjectNode event = (ObjectNode) JSON.readTree(raw);
+                ObjectNode event = (ObjectNode) parsed;
                 event.put("exchange_event_time", Instant.ofEpochMilli(timestamp).toString());
                 event.put("received_at", Instant.ofEpochMilli(receivedAt).toString());
                 out.collect(JSON.writeValueAsString(event));
             } catch (Exception serializationError) {
                 quarantine(context, raw, "SERIALIZATION_ERROR", timestamp, receivedAt, watermark);
             }
+        }
+
+        private boolean outsideCorrectionHorizon(long timestamp, long watermark) {
+            long windowStart = Math.floorDiv(timestamp, WINDOW_SECONDS * 1000L)
+                    * WINDOW_SECONDS * 1000L;
+            long cleanupTime = windowStart + WINDOW_SECONDS * 1000L - 1L
+                    + LATE_CORRECTION_SECONDS * 1000L;
+            return cleanupTime <= watermark;
         }
 
         private void quarantine(
@@ -458,6 +494,11 @@ public final class MarketValidationJob {
             result.put("symbol", symbol);
             result.put("window_start", Instant.ofEpochMilli(context.window().getStart()).toString());
             result.put("window_end", Instant.ofEpochMilli(context.window().getEnd()).toString());
+            ValueState<Long> revisionState = context.windowState().getState(
+                    new ValueStateDescriptor<>("window-revision-" + windowType, Long.class));
+            long revision = revisionState.value() == null ? 1L : revisionState.value() + 1L;
+            revisionState.update(revision);
+            result.put("window_revision", revision);
             result.put("trade_count", aggregate.tradeCount);
             result.put("base_quantity", aggregate.baseQuantity.toPlainString());
             result.put("quote_volume", aggregate.quoteVolume.toPlainString());
@@ -467,8 +508,15 @@ public final class MarketValidationJob {
             ValueStateDescriptor<String> descriptor = new ValueStateDescriptor<>(
                     "cvd-" + windowType, String.class);
             ValueState<String> cvdState = context.globalState().getState(descriptor);
-            BigDecimal cvd = new BigDecimal(cvdState.value() == null ? "0" : cvdState.value()).add(delta);
+            ValueState<String> priorWindowDeltaState = context.windowState().getState(
+                    new ValueStateDescriptor<>("window-delta-" + windowType, String.class));
+            BigDecimal priorWindowDelta = new BigDecimal(
+                    priorWindowDeltaState.value() == null ? "0" : priorWindowDeltaState.value());
+            BigDecimal cvd = new BigDecimal(cvdState.value() == null ? "0" : cvdState.value())
+                    .subtract(priorWindowDelta)
+                    .add(delta);
             cvdState.update(cvd.toPlainString());
+            priorWindowDeltaState.update(delta.toPlainString());
             result.put("delta_quantity", delta.toPlainString());
             result.put("cvd", cvd.toPlainString());
             out.collect(JSON.writeValueAsString(result));

@@ -59,15 +59,69 @@ class ClickHouseAnalyticsConsumer:
     async def process_message(self, message: Any) -> None:
         # Flink serializes metric decimals as JSON numbers. Decimal parsing avoids
         # the precision loss caused by json.loads' default binary float parser.
-        event = json.loads(message.value, parse_float=Decimal)
         source = KafkaSourcePosition(message.topic, message.partition, message.offset)
-        if message.topic == "market.trade.aggregate":
-            await asyncio.to_thread(self.writer.write_trade_aggregate, event, source)
-        elif message.topic == "market.metrics":
-            if event.get("metric_type") == "trusted_book_snapshot":
-                await asyncio.to_thread(self.writer.write_book_metrics, event, source)
-        else:
-            raise ValueError(f"unsupported analytics topic: {message.topic}")
+        raw_payload = message.value.decode("utf-8", errors="replace")
+        try:
+            event = json.loads(message.value, parse_float=Decimal)
+        except (json.JSONDecodeError, UnicodeDecodeError) as error:
+            await self._audit_invalid(source, "INVALID_JSON", str(error), raw_payload)
+            await self._commit(message)
+            return
+        try:
+            if message.topic == "market.trade.aggregate":
+                await asyncio.to_thread(self.writer.write_trade_aggregate, event, source)
+                if event.get("window_revision", 1) > 1:
+                    await self._audit_invalid(
+                        source,
+                        "LATE_CORRECTION",
+                        "Event-time window revision "
+                        f"{event['window_revision']} replaced an earlier revision",
+                        raw_payload,
+                        symbol=event.get("symbol", ""),
+                    )
+            elif message.topic == "market.metrics":
+                if event.get("metric_type") == "trusted_book_snapshot":
+                    await asyncio.to_thread(self.writer.write_book_metrics, event, source)
+                else:
+                    await self._audit_invalid(
+                        source,
+                        "UNSUPPORTED_ANALYTIC_EVENT",
+                        "market.metrics event is not a trusted book snapshot",
+                        raw_payload,
+                        symbol=event.get("symbol", "") if isinstance(event, dict) else "",
+                    )
+            else:
+                raise ValueError(f"unsupported analytics topic: {message.topic}")
+        except (ValueError, TypeError, AttributeError) as error:
+            symbol = event.get("symbol", event.get("s", "")) if isinstance(event, dict) else ""
+            await self._audit_invalid(
+                source,
+                "INVALID_ANALYTIC_EVENT",
+                str(error),
+                raw_payload,
+                symbol=symbol,
+            )
+        await self._commit(message)
+
+    async def _audit_invalid(
+        self,
+        source: KafkaSourcePosition,
+        issue_code: str,
+        detail: str,
+        raw_payload: str,
+        *,
+        symbol: str = "",
+    ) -> None:
+        await asyncio.to_thread(
+            self.writer.record_quality_issue,
+            source,
+            issue_code=issue_code,
+            detail=detail,
+            raw_payload=raw_payload,
+            symbol=symbol,
+        )
+
+    async def _commit(self, message: Any) -> None:
         tp = TopicPartition(message.topic, message.partition)
         await self.consumer.commit({tp: message.offset + 1})
 

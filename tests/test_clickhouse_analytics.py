@@ -45,11 +45,48 @@ def test_batch_write_replicates_exact_decimal_to_dws_and_ads():
     row = json.loads(requests[0].content)
     assert row["base_quantity"] == TRADE["base_quantity"]
     assert row["cvd"] == TRADE["cvd"]
+    assert row["window_revision"] == 1
     assert (row["source_topic"], row["source_partition"], row["source_offset"]) == (
         SOURCE.topic,
         SOURCE.partition,
         SOURCE.offset,
     )
+
+
+def test_transient_clickhouse_error_retries_with_backoff():
+    requests = []
+    sleeps = []
+
+    def handler(request):
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(503, text="temporary outage")
+        return httpx.Response(200)
+
+    with ClickHouseAnalyticsWriter(
+        transport=httpx.MockTransport(handler),
+        retry_sleep=sleeps.append,
+    ) as writer:
+        writer.write_trade_aggregate({**TRADE, "window_revision": 2}, SOURCE)
+
+    assert len(requests) == 3  # DWS retry, then ADS
+    assert sleeps == [0.25]
+    assert json.loads(requests[1].content)["window_revision"] == 2
+
+
+def test_nontransient_clickhouse_error_is_not_retried():
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(400, text="bad insert")
+
+    with ClickHouseAnalyticsWriter(
+        transport=httpx.MockTransport(handler), retry_sleep=lambda _: None
+    ) as writer:
+        with pytest.raises(httpx.HTTPStatusError):
+            writer.write_trade_aggregate(TRADE, SOURCE)
+    assert len(requests) == 1
 
 
 def test_book_metric_stream_write_targets_dws_and_ads():
@@ -142,6 +179,7 @@ class _FakeWriter:
     def __init__(self, fail=False):
         self.fail = fail
         self.calls = []
+        self.audit = []
 
     def write_trade_aggregate(self, event, source):
         self.calls.append((event, source))
@@ -150,6 +188,9 @@ class _FakeWriter:
 
     def close(self):
         pass
+
+    def record_quality_issue(self, source, **kwargs):
+        self.audit.append((source, kwargs))
 
 
 class _FakeConsumer:
@@ -223,3 +264,29 @@ def test_stream_consumer_parses_unquoted_decimal_json_without_float_loss():
     assert writer.calls[0][0]["base_quantity"] == Decimal(
         "0.12345678901234567890123456789012345678"
     )
+
+
+def test_stream_consumer_audits_invalid_json_then_commits_offset():
+    writer = _FakeWriter()
+    service, consumer = _consumer(writer)
+    message = SimpleNamespace(
+        topic="market.trade.aggregate", partition=2, offset=8, value=b"not-json"
+    )
+    asyncio.run(service.process_message(message))
+    assert writer.audit[0][1]["issue_code"] == "INVALID_JSON"
+    assert writer.audit[0][1]["raw_payload"] == "not-json"
+    assert list(consumer.commits[0].values()) == [9]
+
+
+def test_stream_consumer_audit_failure_does_not_commit_offset():
+    class BrokenAuditWriter(_FakeWriter):
+        def record_quality_issue(self, source, **kwargs):
+            raise RuntimeError("audit table unavailable")
+
+    service, consumer = _consumer(BrokenAuditWriter())
+    message = SimpleNamespace(
+        topic="market.trade.aggregate", partition=0, offset=4, value=b"not-json"
+    )
+    with pytest.raises(RuntimeError, match="audit table unavailable"):
+        asyncio.run(service.process_message(message))
+    assert consumer.commits == []
