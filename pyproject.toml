@@ -8,9 +8,11 @@ version = "0.1.0"
 description = "Real-time cryptocurrency market data ingestion and microstructure analytics platform"
 requires-python = ">=3.12"
 dependencies = [
-    "websockets>=17.0",
-    "pydantic>=2.0,<3.0",
+    "fastapi>=0.115,<1.0",
     "httpx>=0.27,<1.0",
+    "pydantic>=2.0,<3.0",
+    "websockets>=17.0",
+    "uvicorn>=0.30,<1.0",
     "polars>=1.0,<2.0",
     "aiokafka>=0.12,<1.0",
 ]
