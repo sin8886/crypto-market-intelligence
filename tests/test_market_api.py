@@ -112,6 +112,21 @@ def test_overview_reports_freshness_and_quality_counts():
     assert response.json()["clickhouse"] == "connected"
 
 
+def test_frontend_origin_can_call_read_api():
+    client = TestClient(api_app())
+
+    response = client.options(
+        "/api/v1/overview",
+        headers={
+            "Origin": "http://localhost:5173",
+            "Access-Control-Request-Method": "GET",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.headers["access-control-allow-origin"] == "http://localhost:5173"
+
+
 def test_latest_book_normalizes_symbol_and_returns_exact_decimal_text():
     repository = FakeRepository()
     client = TestClient(api_app(repository))

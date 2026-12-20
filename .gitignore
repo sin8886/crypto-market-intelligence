@@ -11,6 +11,8 @@ dist/
 .venv/
 venv/
 env/
+frontend/node_modules/
+frontend/*.tsbuildinfo
 
 # Testing and coverage
 .pytest_cache/

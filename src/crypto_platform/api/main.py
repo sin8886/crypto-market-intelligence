@@ -10,6 +10,7 @@ from typing import Any, Literal
 
 from fastapi import FastAPI, Query, Request, WebSocket
 from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -181,6 +182,20 @@ def create_app(
             {"name": "quality", "description": "Quality audit summaries."},
         ],
         lifespan=lifespan,
+    )
+    cors_origins = [
+        origin.strip()
+        for origin in os.getenv(
+            "API_CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
+        ).split(",")
+        if origin.strip()
+    ]
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=cors_origins,
+        allow_credentials=False,
+        allow_methods=["GET", "OPTIONS"],
+        allow_headers=["Accept", "Content-Type"],
     )
     app.state.repository = (
         repository
