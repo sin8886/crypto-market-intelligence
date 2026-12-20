@@ -1,4 +1,4 @@
-# ClickHouse data model (Day 31-32)
+# ClickHouse data model (Day 31-33)
 
 ## Local service
 
@@ -60,7 +60,8 @@ tables and loading path are introduced in following days.
 ## DDL
 
 The idempotent bootstrap DDL is `clickhouse/init/001_layers.sql`. The Day 32
-DWD schemas are in `clickhouse/init/002_dwd.sql`. ClickHouse's official
+DWD schemas are in `clickhouse/init/002_dwd.sql`; Day 33 DWS/ADS schemas are in
+`clickhouse/init/003_dws_ads.sql`. ClickHouse's official
 container runs SQL scripts mounted under `/docker-entrypoint-initdb.d` when it
 initializes an empty data directory. Since the Day 31 named volume already
 exists, apply the new DWD DDL manually:
@@ -167,3 +168,57 @@ The expected health result contains `healthy = 1`; `market_raw.events` should
 be present alongside the four layer databases. `docker compose down -v` removes
 the named database volume and should only be used when intentionally resetting
 local ClickHouse data.
+
+## DWS and ADS (Day 33)
+
+`market_dws.trade_window_metrics` and `market_ads.trade_window_overview` store
+one Flink trade aggregate per symbol, window type, and window start. Both retain
+trade count, exact base/quote quantities, aggressor quantities, delta, CVD,
+timestamps, and Kafka source coordinates. `market_dws.book_metrics` retains
+trusted order book metrics by symbol, generated time, and book version;
+`market_ads.latest_book_metrics` serves the latest version per symbol.
+Quantities and prices use `Decimal(76, 38)`. The writer sends decimal strings
+through JSONEachRow without converting through float.
+
+All four are `ReplacingMergeTree` tables. Replay may write the same logical key
+again; ClickHouse eventually collapses those rows. Queries that need immediate
+deduplication should use `FINAL`. The DWS/ADS consumer uses Kafka
+`read_committed` and manual commits. It writes a record to DWS and ADS first,
+then commits that source offset. If either ClickHouse insert fails, it leaves
+the offset uncommitted for retry. A partial DWS success followed by ADS failure
+can create a replay duplicate, which the replacement table and `FINAL` handle.
+The consumer also accepts older aggregate records that predate `delta_quantity`
+and `cvd`: it derives the window delta from buy/sell aggressor quantities and
+uses that delta as the only available CVD value for those historical rows.
+
+Apply the Day 33 schema to the existing local volume:
+
+```bash
+docker compose exec -T clickhouse clickhouse-client \
+  --user "${CLICKHOUSE_USER:-crypto}" \
+  --password "${CLICKHOUSE_PASSWORD:-crypto-local}" \
+  --multiquery < clickhouse/init/003_dws_ads.sql
+```
+
+Run the batch-write and reconciliation smoke check:
+
+```bash
+PYTHONPATH=src python scripts/validation/clickhouse_analytics_smoke.py
+```
+
+Run the Kafka-to-ClickHouse consumer in a separate WSL terminal while Flink is
+publishing `market.trade.aggregate` and `market.metrics`:
+
+```bash
+PYTHONPATH=src python scripts/ingest/clickhouse_analytics_consumer.py
+```
+
+To compare row counts and aggregate totals after streaming, run:
+
+```bash
+PYTHONPATH=src python -c 'from crypto_platform.storage.clickhouse_analytics import ClickHouseAnalyticsWriter; w=ClickHouseAnalyticsWriter(); print(w.reconcile_trade_windows()); w.close()'
+```
+
+The result has `matches: true` when DWS and ADS deduplicated row counts,
+aggregate trade counts, base quantities, and quote volume agree. The smoke
+script writes a small unique `DAY33TEST` row and leaves it for inspection.
