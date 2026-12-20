@@ -107,12 +107,20 @@ If a component has advanced Kafka offsets without corresponding durable writes,
 record that as a defect and use the documented backfill path; do not infer
 zero-loss from a healthy container alone.
 
-## Day 46: online, replay, and offline parity
+## Day 46: online, replay, and offline parity (deferred)
 
-Use a bounded time range containing a known trade. Compare the market API raw
-replay result with the archived segment and verify its topic/partition/offset.
-Then run the deterministic book replay tests and compare the final update ID,
-best bid/ask, and top-N depth with the online snapshot for the same event range.
+The deterministic RAW replay and book replay tests remain useful, but they do
+not prove exact parity with the current online book publisher. The publisher
+and the market collector open independent Binance depth WebSocket connections,
+so their update ID sequences can differ. Exact live-versus-replay parity is
+deferred; it is not required for normal collection, book publication, API, or
+dashboard operation. Do not report the parity acceptance as passed.
+
+To complete this acceptance later, first make online snapshot publication and
+RAW archival use the same Kafka depth sequence, buffering events while the REST
+snapshot is fetched. Then replay a bounded interval from those archived events
+and compare final update ID, bids, asks, and top-N depth with the online
+snapshot. The existing deterministic checks can still be run independently:
 
 ```bash
 PYTHONPATH=src pytest tests/test_orderbook_replay.py tests/test_market_replay.py
