@@ -93,6 +93,34 @@ services:
       start_period: 30s
     restart: unless-stopped
 
+  clickhouse:
+    image: clickhouse/clickhouse-server:26.11-alpine
+    hostname: clickhouse
+    ports:
+      - "127.0.0.1:8123:8123"
+      - "127.0.0.1:9000:9000"
+    environment:
+      CLICKHOUSE_DB: market_raw
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-crypto}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-crypto-local}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+      - ./clickhouse/init:/docker-entrypoint-initdb.d:ro
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    mem_limit: 2g
+    cpus: 1.0
+    healthcheck:
+      test: ["CMD", "clickhouse-client", "--query", "SELECT 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    restart: unless-stopped
+
   kafka-topics:
     image: apache/kafka:3.9.1
     depends_on:
@@ -110,3 +138,4 @@ services:
 volumes:
   kafka-data:
   flink-checkpoints:
+  clickhouse-data:
