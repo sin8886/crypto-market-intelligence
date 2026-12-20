@@ -1,4 +1,4 @@
-# Market read API (Day 37)
+# Market read and replay API (Day 37-39)
 
 The FastAPI service is read-only and serves persisted ClickHouse data. It does
 not expose raw payloads from the quality audit table. Start ClickHouse first,
@@ -22,6 +22,7 @@ Compose ClickHouse service.
 | `GET /api/v1/orderbook/{symbol}/latest` | Latest trusted book metrics for one symbol | `200` metric object or `404 BOOK_NOT_FOUND` |
 | `GET /api/v1/metrics/trades` | Event-time or processing-time trade-window history | `200` page object |
 | `GET /api/v1/quality` | Audit issue counts by code and latest occurrence | `200` quality summary |
+| `GET /api/v1/replay/raw` | Time-bounded query over committed RAW archive segments, including Kafka offset gaps | `200` paged original records |
 
 All returned times are UTC. Decimal metric values are serialized as JSON
 strings to preserve precision. Historical windows use the half-open range
@@ -79,3 +80,25 @@ Supported channels are `trades` (from `market.trade.aggregate`) and `book` (trus
 The server sends a `heartbeat` message every 20 seconds. Reply with `{"action":"pong","id":"<heartbeat id>"}`; connections that do not reply within 10 seconds are closed. Each client has its own bounded outbound queue. If a client cannot keep up, only that connection is closed with WebSocket code 1013.
 
 The bridge reads `market.trade.aggregate` and `market.metrics` from Kafka. Set `KAFKA_BOOTSTRAP_SERVERS` to override the default `localhost:9092`.
+
+## RAW history and replay
+
+The RAW query and replay read committed, checksummed `*.jsonl.gz` segments and their `manifest.jsonl` entries under `RAW_ARCHIVE_ROOT` (default `data/raw/archive`). Uncommitted segment files are ignored. `raw_payload` is returned as archived and is not parsed and re-serialized. Queries require timezone-aware `start_time` and `end_time`, use the half-open receive-time range `[start_time, end_time)`, support optional `symbol` and `event_type`, and are capped at seven days and 1,000 HTTP rows per page.
+
+The API can only replay data that has been captured. Run the RAW Kafka archive consumer in a separate WSL terminal before expecting live archive files:
+
+```bash
+PYTHONPATH=src python scripts/ingest/kafka_raw_archive_consumer.py
+```
+
+The consumer writes compressed segments under `data/raw/archive` by default. Override the path with `RAW_ARCHIVE_ROOT`. It also produces the existing local DWD files under `data/processed/dwd`.
+
+Kafka offset discontinuities are returned in `gaps_before` on the following archived record and emitted as separate `type: "gap"` WebSocket messages before that event. A gap names the source topic, partition, missing offset range, and following offset. The service marks observed internal offset jumps; it cannot claim completeness before the first or after the last captured offset.
+
+Connect to `ws://localhost:8000/ws/replay` and send a start request:
+
+```json
+{"action":"start","start_time":"2026-12-20T00:00:00Z","end_time":"2026-12-20T01:00:00Z","symbol":"BTCUSDT","speed":1}
+```
+
+Playback starts immediately and streams `raw_event` records in receive-time order. The optional speed is bounded from `0.1` to `100`. Send `{"action":"pause"}`, `{"action":"resume"}`, `{"action":"set_speed","speed":2}`, `{"action":"seek","received_at":"2026-12-20T00:30:00Z"}`, or `{"action":"stop"}` to control playback. A replay is limited to 5,000 events per WebSocket session; the `replay_started.truncated` field reports when more matching events exist.

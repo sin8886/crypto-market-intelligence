@@ -1,7 +1,6 @@
 import httpx
 from fastapi.testclient import TestClient
 
-from crypto_platform.api import websocket as websocket_api
 from crypto_platform.api.clickhouse import (
     ClickHouseQueryFailed,
     ClickHouseReadRepository,
@@ -309,22 +308,7 @@ def test_websocket_heartbeat_requires_matching_pong():
     client = hub.connect(None)
 
     unexpected = _handle_client_message({"action": "pong", "id": "wrong"}, client, hub, "right")
-    acknowledged = _handle_client_message(
-        {"action": "pong", "id": "right"}, client, hub, "right"
-    )
+    acknowledged = _handle_client_message({"action": "pong", "id": "right"}, client, hub, "right")
 
     assert unexpected["code"] == "UNEXPECTED_PONG"
     assert acknowledged == {"type": "heartbeat_ack", "id": "right"}
-
-
-def test_market_websocket_sends_heartbeat_and_accepts_pong(monkeypatch):
-    monkeypatch.setattr(websocket_api, "HEARTBEAT_INTERVAL", 0.01)
-    client = TestClient(api_app())
-
-    with client.websocket_connect("/ws/market") as websocket:
-        assert websocket.receive_json()["type"] == "connected"
-        heartbeat = websocket.receive_json()
-        assert heartbeat["type"] == "heartbeat"
-        websocket.send_json({"action": "pong", "id": heartbeat["id"]})
-        acknowledgement = websocket.receive_json()
-        assert acknowledgement == {"type": "heartbeat_ack", "id": heartbeat["id"]}

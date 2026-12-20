@@ -18,6 +18,12 @@ from crypto_platform.api.clickhouse import (
     ClickHouseReadRepository,
     ClickHouseUnavailable,
 )
+from crypto_platform.api.replay import (
+    RawArchiveReader,
+    ReplayArchiveError,
+    ReplayRangeTooLarge,
+    serve_replay_websocket,
+)
 from crypto_platform.api.websocket import (
     KafkaWebSocketBridge,
     SubscriptionHub,
@@ -58,9 +64,9 @@ class OverviewResponse(BaseModel):
     latest_book_snapshot: datetime | None
     quality_issue_count: int = Field(ge=0)
 
-    _utc_fields = field_validator(
-        "latest_trade_window", "latest_book_snapshot", mode="before"
-    )(_as_utc_datetime)
+    _utc_fields = field_validator("latest_trade_window", "latest_book_snapshot", mode="before")(
+        _as_utc_datetime
+    )
 
 
 class BookResponse(BaseModel):
@@ -82,9 +88,7 @@ class BookResponse(BaseModel):
     depth_imbalance: Decimal = Field(ge=-1, le=1)
     microprice: Decimal = Field(gt=0)
 
-    _utc_fields = field_validator("generated_at", "received_at", mode="before")(
-        _as_utc_datetime
-    )
+    _utc_fields = field_validator("generated_at", "received_at", mode="before")(_as_utc_datetime)
 
 
 class TradeMetric(BaseModel):
@@ -102,9 +106,9 @@ class TradeMetric(BaseModel):
     cvd: Decimal
     received_at: datetime
 
-    _utc_fields = field_validator(
-        "window_start", "window_end", "received_at", mode="before"
-    )(_as_utc_datetime)
+    _utc_fields = field_validator("window_start", "window_end", "received_at", mode="before")(
+        _as_utc_datetime
+    )
 
 
 class TradeHistoryResponse(BaseModel):
@@ -128,11 +132,29 @@ class QualityResponse(BaseModel):
     by_code: list[QualityItem]
 
 
+class RawReplayEvent(BaseModel):
+    record: dict[str, Any]
+    gaps_before: list[dict[str, Any]]
+
+
+class RawReplayResponse(BaseModel):
+    start_time: datetime
+    end_time: datetime
+    total: int
+    total_gaps: int
+    offset: int
+    limit: int
+    has_more: bool
+    next_offset: int | None
+    events: list[RawReplayEvent]
+
+
 def create_app(
     repository: ClickHouseReadRepository | Any | None = None,
     *,
     websocket_hub: SubscriptionHub | None = None,
     kafka_bridge: Any | None = None,
+    replay_reader: RawArchiveReader | None = None,
 ) -> FastAPI:
     hub = websocket_hub or SubscriptionHub()
     bridge = kafka_bridge or KafkaWebSocketBridge(hub)
@@ -170,6 +192,9 @@ def create_app(
         )
     )
     app.state.websocket_hub = hub
+    app.state.replay_reader = replay_reader or RawArchiveReader(
+        os.getenv("RAW_ARCHIVE_ROOT", "data/raw/archive")
+    )
 
     @app.exception_handler(ApiError)
     async def api_error_handler(_: Request, error: ApiError) -> JSONResponse:
@@ -177,9 +202,7 @@ def create_app(
         return JSONResponse(status_code=error.status_code, content=body.model_dump())
 
     @app.exception_handler(RequestValidationError)
-    async def validation_error_handler(
-        _: Request, error: RequestValidationError
-    ) -> JSONResponse:
+    async def validation_error_handler(_: Request, error: RequestValidationError) -> JSONResponse:
         body = ErrorResponse(
             code="VALIDATION_ERROR",
             message="One or more request parameters are invalid",
@@ -207,6 +230,10 @@ def create_app(
     @app.websocket("/ws/market")
     async def market_websocket(websocket: WebSocket) -> None:
         await serve_websocket(websocket, app.state.websocket_hub)
+
+    @app.websocket("/ws/replay")
+    async def replay_websocket(websocket: WebSocket) -> None:
+        await serve_replay_websocket(websocket, app.state.replay_reader)
 
     @app.get(
         "/api/v1/overview",
@@ -301,6 +328,48 @@ def create_app(
     )
     def quality_status() -> QualityResponse:
         return QualityResponse.model_validate(app.state.repository.quality_status())
+
+    @app.get(
+        "/api/v1/replay/raw",
+        response_model=RawReplayResponse,
+        responses={
+            400: {"model": ErrorResponse},
+            413: {"model": ErrorResponse},
+            503: {"model": ErrorResponse},
+        },
+        tags=["metrics"],
+        summary="Query committed RAW archive records and offset gaps",
+    )
+    def raw_replay_history(
+        start_time: datetime,
+        end_time: datetime,
+        symbol: str | None = Query(
+            default=None, min_length=5, max_length=20, pattern="^[A-Za-z0-9]+$"
+        ),
+        event_type: str | None = Query(default=None, min_length=1, max_length=40),
+        limit: int = Query(default=100, ge=1, le=1000),
+        offset: int = Query(default=0, ge=0, le=18_446_744_073_709_551_615),
+    ) -> RawReplayResponse:
+        if start_time.tzinfo is None or start_time.utcoffset() is None:
+            raise ApiError(400, "TIMEZONE_REQUIRED", "start_time must include a timezone")
+        if end_time.tzinfo is None or end_time.utcoffset() is None:
+            raise ApiError(400, "TIMEZONE_REQUIRED", "end_time must include a timezone")
+        try:
+            result = app.state.replay_reader.query(
+                start_time=start_time,
+                end_time=end_time,
+                symbol=symbol.upper() if symbol else None,
+                event_type=event_type,
+                limit=limit,
+                offset=offset,
+            )
+        except ValueError as error:
+            raise ApiError(400, "INVALID_REPLAY_RANGE", str(error)) from error
+        except ReplayRangeTooLarge as error:
+            raise ApiError(413, "REPLAY_RANGE_TOO_LARGE", str(error)) from error
+        except ReplayArchiveError as error:
+            raise ApiError(503, "RAW_ARCHIVE_UNAVAILABLE", str(error)) from error
+        return RawReplayResponse.model_validate(result)
 
     return app
 
