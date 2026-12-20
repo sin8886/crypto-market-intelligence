@@ -1,5 +1,5 @@
 
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from types import SimpleNamespace
 
 import pytest
@@ -98,10 +98,12 @@ def test_best_bid_and_ask(book):
 def test_bbo_spread_mid_and_microprice(book):
     assert book.spread == Decimal("0.10")
     assert book.mid_price == Decimal("60000.15")
-    expected = (
-        Decimal("60000.20") * Decimal("1.5")
-        + Decimal("60000.10") * Decimal("1.0")
-    ) / Decimal("2.5")
+    with localcontext() as context:
+        context.prec = 34
+        expected = (
+            Decimal("60000.20") * Decimal("1.5")
+            + Decimal("60000.10") * Decimal("1.0")
+        ) / Decimal("2.5")
     assert book.microprice == expected
 
 
@@ -115,7 +117,10 @@ def test_depth_and_imbalance_support_top_n(book):
 
     assert book.depth(levels=1) == (Decimal("1.5"), Decimal("1.0"))
     assert book.depth() == (Decimal("6.0"), Decimal("7.0"))
-    assert book.depth_imbalance() == Decimal("-1") / Decimal("13")
+    with localcontext() as context:
+        context.prec = 34
+        expected = Decimal("-1") / Decimal("13")
+    assert book.depth_imbalance() == expected
 
 
 def test_metrics_return_none_for_missing_bbo_or_empty_depth():
@@ -124,6 +129,16 @@ def test_metrics_return_none_for_missing_bbo_or_empty_depth():
     assert book.mid_price is None
     assert book.microprice is None
     assert book.depth_imbalance() is None
+
+
+def test_book_price_metrics_fit_clickhouse_scale():
+    book = OrderBook("BTCUSDT")
+    book.bids = {Decimal("0.00000000000000000000000000000000000001"): Decimal("1")}
+    book.asks = {Decimal("0.00000000000000000000000000000000000002"): Decimal("1")}
+
+    expected = Decimal("0.00000000000000000000000000000000000002")
+    assert book.mid_price == expected
+    assert book.microprice == expected
 
 
 def test_depth_rejects_nonpositive_level_count(book):

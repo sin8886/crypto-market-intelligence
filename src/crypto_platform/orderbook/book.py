@@ -2,7 +2,7 @@
 """Local Binance Spot Level 2 order book."""
 
 from dataclasses import dataclass, field
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_EVEN, Decimal, InvalidOperation, localcontext
 from enum import StrEnum
 from typing import Any
 
@@ -215,7 +215,9 @@ class OrderBook:
         bid, ask = self.best_bid, self.best_ask
         if bid is None or ask is None:
             return None
-        return ask[0] - bid[0]
+        with localcontext() as context:
+            context.prec = 80
+            return ask[0] - bid[0]
 
     @property
     def mid_price(self) -> Decimal | None:
@@ -223,7 +225,9 @@ class OrderBook:
         bid, ask = self.best_bid, self.best_ask
         if bid is None or ask is None:
             return None
-        return (bid[0] + ask[0]) / Decimal(2)
+        with localcontext() as context:
+            context.prec = 80
+            return _fit_storage_scale((bid[0] + ask[0]) / Decimal(2))
 
     def depth(self, levels: int | None = None) -> tuple[Decimal, Decimal]:
         """Return bid and ask quantity depth across the requested top levels."""
@@ -234,23 +238,44 @@ class OrderBook:
         if levels is not None:
             bid_prices = bid_prices[:levels]
             ask_prices = ask_prices[:levels]
-        return (
-            sum((self.bids[price] for price in bid_prices), Decimal(0)),
-            sum((self.asks[price] for price in ask_prices), Decimal(0)),
-        )
+        with localcontext() as context:
+            context.prec = 80
+            return (
+                sum((self.bids[price] for price in bid_prices), Decimal(0)),
+                sum((self.asks[price] for price in ask_prices), Decimal(0)),
+            )
 
     def depth_imbalance(self, levels: int | None = None) -> Decimal | None:
         """Normalized bid/ask depth imbalance in [-1, 1]."""
         bid_depth, ask_depth = self.depth(levels)
-        total = bid_depth + ask_depth
-        if total == 0:
-            return None
-        return (bid_depth - ask_depth) / total
+        with localcontext() as context:
+            context.prec = 80
+            total = bid_depth + ask_depth
+            if total == 0:
+                return None
+            difference = bid_depth - ask_depth
+        with localcontext() as context:
+            context.prec = 34
+            return _fit_storage_scale(difference / total)
 
     @property
     def microprice(self) -> Decimal | None:
         """Quantity-weighted BBO price, or None for empty/zero-size BBO."""
         bid, ask = self.best_bid, self.best_ask
-        if bid is None or ask is None or bid[1] + ask[1] == 0:
+        if bid is None or ask is None or (bid[1] == 0 and ask[1] == 0):
             return None
-        return (ask[0] * bid[1] + bid[0] * ask[1]) / (bid[1] + ask[1])
+        with localcontext() as context:
+            context.prec = 160
+            numerator = ask[0] * bid[1] + bid[0] * ask[1]
+            denominator = bid[1] + ask[1]
+        with localcontext() as context:
+            context.prec = 34
+            return _fit_storage_scale(numerator / denominator)
+
+
+def _fit_storage_scale(value: Decimal) -> Decimal:
+    if value.as_tuple().exponent < -38:
+        with localcontext() as context:
+            context.prec = 80
+            return value.quantize(Decimal("1e-38"), rounding=ROUND_HALF_EVEN)
+    return value

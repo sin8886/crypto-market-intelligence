@@ -199,17 +199,15 @@ public final class MarketValidationJob {
         var asks = levels(snapshot.path("asks"), false);
         var bestBid = bids.get(0);
         var bestAsk = asks.get(0);
-        BigDecimal bidDepth = bids.stream().limit(20).map(Level::quantity)
-                .reduce(BigDecimal.ZERO, BigDecimal::add);
-        BigDecimal askDepth = asks.stream().limit(20).map(Level::quantity)
-                .reduce(BigDecimal.ZERO, BigDecimal::add);
-        BigDecimal depthTotal = bidDepth.add(askDepth);
-        BigDecimal imbalance = bidDepth.subtract(askDepth).divide(depthTotal, java.math.MathContext.DECIMAL128);
-        BigDecimal spread = bestAsk.price().subtract(bestBid.price());
-        BigDecimal midPrice = bestAsk.price().add(bestBid.price()).divide(BigDecimal.valueOf(2));
-        BigDecimal microprice = bestAsk.price().multiply(bestBid.quantity())
-                .add(bestBid.price().multiply(bestAsk.quantity()))
-                .divide(bestBid.quantity().add(bestAsk.quantity()), java.math.MathContext.DECIMAL128);
+        BigDecimal bidDepth = MetricFormulas.topDepth(
+                bids.stream().map(Level::quantity).toList(), 20);
+        BigDecimal askDepth = MetricFormulas.topDepth(
+                asks.stream().map(Level::quantity).toList(), 20);
+        BigDecimal imbalance = MetricFormulas.depthImbalance(bidDepth, askDepth);
+        BigDecimal spread = MetricFormulas.spread(bestBid.price(), bestAsk.price());
+        BigDecimal midPrice = MetricFormulas.midPrice(bestBid.price(), bestAsk.price());
+        BigDecimal microprice = MetricFormulas.microprice(
+                bestBid.price(), bestBid.quantity(), bestAsk.price(), bestAsk.quantity());
 
         ObjectNode metrics = JSON.createObjectNode();
         metrics.put("metric_type", "trusted_book_snapshot");
@@ -446,7 +444,8 @@ public final class MarketValidationJob {
                 BigDecimal quantity = new BigDecimal(trade.path("q").asText());
                 accumulator.tradeCount++;
                 accumulator.baseQuantity = accumulator.baseQuantity.add(quantity);
-                accumulator.quoteVolume = accumulator.quoteVolume.add(price.multiply(quantity));
+                accumulator.quoteVolume = accumulator.quoteVolume.add(
+                        MetricFormulas.quoteVolume(price, quantity));
                 if (trade.path("m").asBoolean()) {
                     accumulator.sellAggressorQuantity = accumulator.sellAggressorQuantity.add(quantity);
                 } else {
@@ -504,7 +503,8 @@ public final class MarketValidationJob {
             result.put("quote_volume", aggregate.quoteVolume.toPlainString());
             result.put("buy_aggressor_quantity", aggregate.buyAggressorQuantity.toPlainString());
             result.put("sell_aggressor_quantity", aggregate.sellAggressorQuantity.toPlainString());
-            BigDecimal delta = aggregate.buyAggressorQuantity.subtract(aggregate.sellAggressorQuantity);
+            BigDecimal delta = MetricFormulas.delta(
+                    aggregate.buyAggressorQuantity, aggregate.sellAggressorQuantity);
             ValueStateDescriptor<String> descriptor = new ValueStateDescriptor<>(
                     "cvd-" + windowType, String.class);
             ValueState<String> cvdState = context.globalState().getState(descriptor);
@@ -512,9 +512,10 @@ public final class MarketValidationJob {
                     new ValueStateDescriptor<>("window-delta-" + windowType, String.class));
             BigDecimal priorWindowDelta = new BigDecimal(
                     priorWindowDeltaState.value() == null ? "0" : priorWindowDeltaState.value());
-            BigDecimal cvd = new BigDecimal(cvdState.value() == null ? "0" : cvdState.value())
-                    .subtract(priorWindowDelta)
-                    .add(delta);
+            BigDecimal cvd = MetricFormulas.correctedCvd(
+                    new BigDecimal(cvdState.value() == null ? "0" : cvdState.value()),
+                    priorWindowDelta,
+                    delta);
             cvdState.update(cvd.toPlainString());
             priorWindowDeltaState.update(delta.toPlainString());
             result.put("delta_quantity", delta.toPlainString());
